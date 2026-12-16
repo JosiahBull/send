@@ -29,7 +29,7 @@ async fn main() -> ServerResult<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let env = std::env::vars().collect();
     let config = config::Config::from_env(&env)?;
-    let telemetry = tracing_config::init_tracing();
+    let telemetry = tracing_config::init()?;
     tracing::info!("{}", build_info::BuildInfo::get_buildinfo());
 
     let result = run(config, async {
