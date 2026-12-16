@@ -8,6 +8,8 @@ A file transfer tool for sharing files over the internet.
 curl https://raw.githubusercontent.com/JosiahBull/send/main/scripts/upload.sh | bash -s -- --key ~/.ssh/id_ed25519 -f <file>
 ```
 
+The client retries an interrupted upload up to twice when it can tell the full file was never sent. Each attempt starts at byte zero and signs a fresh nonce. Use `--retries 0` to disable retries.
+
 ## Permanent installation
 
 ```bash

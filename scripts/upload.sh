@@ -7,10 +7,11 @@
 
 set -o errexit -o nounset -o pipefail
 
-help_text="Usage: upload.sh [--expiry <expiry>] [--rename-file <rename-file>] --key <key> --domain <domain> <file-to-upload>"
+help_text="Usage: upload.sh [--expiry <expiry>] [--retries <0-9>] [--rename-file <rename-file>] --key <key> --domain <domain> <file-to-upload>"
 
 # Parse the command line arguments
 expiry="6h"
+retries=2
 rename_file=""
 file_to_upload=""
 do_install=""
@@ -25,6 +26,14 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --expiry)
             expiry="$2"
+            shift
+            ;;
+        --retries)
+            retries="${2:-}"
+            if [[ ! $retries =~ ^[0-9]$ ]]; then
+                echo "Error: --retries must be a digit from 0 to 9" >&2
+                exit 1
+            fi
             shift
             ;;
         --rename-file)
@@ -153,40 +162,56 @@ if [ $expiry_secs -eq 0 ]; then
     exit 1
 fi
 
-# Get the nonce from the server
-nonce=$(curl -s -X GET $domain/api/v1/nonce)
-nonce=$(echo -n $nonce | sed 's/^"\(.*\)"$/\1/')
+domain=${domain%/}
 
-# Generate the signature using our private key
-signature=$(echo -n $nonce | base64 -d | ssh-keygen -Y sign -n file -f $key 2>/dev/null | tr -d '\n')
-
-# Encode the response as a JSON object
-json="{\"nonce\":\"$nonce\",\"signature\":\"$signature\"}"
-
-# Encode into base64
-json=$(echo -n $json | base64)
-
-# Determine the file size in a cross-platform way
+# Determine the file size in a cross-platform way.
 if [[ "$OSTYPE" == "darwin"* ]]; then
     file_size=$(stat -f%z "$file_to_upload")
 else
     file_size=$(stat -c%s "$file_to_upload")
 fi
 
-# Send the request with the signature
-response=$(curl -s \
-    -w "%{http_code}" \
-    --header "Authorization: SshSig $json" \
-    --header "Content-Type: multipart/form-data" \
-    -F "file_name=$rename_file" \
-    -F "file_size=$file_size" \
-    -F "expiry_secs=$expiry" \
-    -F "file=@$file_to_upload" \
-    -X POST \
-    $domain/api/v1/upload
-)
-http_code=${response: -3}
-response=${response:0:${#response}-3}
+for ((attempt = 0; ; attempt++)); do
+    # Generate a fresh signature on every attempt. Upload nonces are single-use.
+    nonce=$(curl --fail --silent --show-error --connect-timeout 10 --retry "$retries" "$domain/api/v1/nonce")
+    nonce=$(printf %s "$nonce" | sed 's/^"\(.*\)"$/\1/')
+    signature=$(printf %s "$nonce" | base64 -d | ssh-keygen -Y sign -n file -f "$key" 2>/dev/null | tr -d '\n')
+    json="{\"nonce\":\"$nonce\",\"signature\":\"$signature\"}"
+    json=$(printf %s "$json" | base64 | tr -d '\r\n')
+
+    transport_status=0
+    response=$(curl --silent --show-error --connect-timeout 10 --retry 0 --no-location \
+        --write-out '\n%{http_code} %{size_upload}' \
+        --header "Authorization: SshSig $json" \
+        --form-string "file_name=$rename_file" \
+        --form-string "file_size=$file_size" \
+        --form-string "expiry_secs=$expiry_secs" \
+        --form "file=@$file_to_upload" \
+        "$domain/api/v1/upload") || transport_status=$?
+    transfer=${response##*$'\n'}
+    response=${response%$'\n'*}
+    read -r http_code bytes_sent <<< "$transfer"
+
+    if (( transport_status == 0 )); then
+        break
+    fi
+
+    # If curl sent fewer bytes than the file, even counting multipart overhead,
+    # the server could not have received the full file. A final HTTP status makes
+    # the server's response authoritative.
+    if [[ $http_code == 000 || $http_code == 1?? ]] &&
+        [[ $bytes_sent =~ ^[0-9]+$ ]] && (( bytes_sent < file_size )); then
+        if (( attempt < retries )); then
+            echo "Upload interrupted. Retrying from the beginning ($((attempt + 1))/$retries)." >&2
+            sleep "$((attempt + 1))"
+            continue
+        fi
+        echo "Error: Upload interrupted before the file was sent." >&2
+    else
+        echo "Error: Upload outcome is unknown. The server may already have received the file." >&2
+    fi
+    exit "$transport_status"
+done
 
 # If 401 or 403, then the signature was invalid
 if [ "$http_code" -eq 401 ] || [ "$http_code" -eq 403 ]; then
