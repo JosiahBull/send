@@ -164,13 +164,6 @@ async fn started_server(
     cmd.env_clear()
         // Rust directives
         .env("RUST_LOG", "DEBUG")
-        // OTEL directives
-        .env("OTEL_SERVICE_NAME", "backend")
-        // .env(
-        //     "OTEL_EXPORTER_OTLP_ENDPOINT",
-        //     "http://telemetry.orb.local:4317",
-        // )
-        .env("TRACE_SAMPLE_PROBABILITY", "1.0")
         // Server directives
         .env("SERVER__HOST", "127.0.0.1")
         .env("SERVER__PORT", free_port.to_string())
