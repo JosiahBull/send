@@ -84,22 +84,16 @@ async fn upload(
 ) -> ServerResult<Json<UploadId>> {
     let field = extractors::extract_field(&mut upload_fields.multipart, "file").await?;
 
+    let stream = field.into_stream().map_err(ServerError::from);
     let key = state
         .uploads
-        .preflight_upload()
-        .uploader_username(username)
-        .file_name(upload_fields.file_name)
-        .file_size(upload_fields.file_size)
-        .expiry(upload_fields.expiry)
-        .call()
-        .await?;
-
-    let s = field.into_stream().map_err(ServerError::from);
-
-    state
-        .uploads
-        // XXX: don't have to clone here, or could make this into a cheap clone by making Key Copy via a byte slice.
-        .upload(key.clone(), upload_fields.file_size, s)
+        .upload(
+            username,
+            upload_fields.file_name,
+            upload_fields.file_size,
+            upload_fields.expiry,
+            stream,
+        )
         .await?;
 
     Ok(Json(key))

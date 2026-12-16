@@ -44,8 +44,6 @@ pub struct Uploads {
 
     /// Delay between sweeps of expired files.
     bookkeeping_interval: Duration,
-    /// Serializes publication and expiration of upload records.
-    publication: tokio::sync::Mutex<()>,
     /// Finalizers own their files even if the client disconnects during database publication.
     finalizers: Mutex<JoinSet<ServerResult<()>>>,
 }
@@ -168,7 +166,6 @@ impl Uploads {
             min_time_to_live,
             max_time_to_live,
             bookkeeping_interval,
-            publication: tokio::sync::Mutex::new(()),
             finalizers: Mutex::new(JoinSet::new()),
         })
     }
@@ -197,7 +194,6 @@ impl Uploads {
     /// Remove expired files and release the bytes actually removed from disk.
     async fn bookkeeping(&self) -> ServerResult<()> {
         let now = chrono::Utc::now();
-        let _publication = self.publication.lock().await;
         for mut upload in Upload::select_next_expiring(&self.db_pool, 0, 1000, now).await? {
             if let Some(file_id) = upload.file_name_on_disk {
                 let path = self.cache_directory.join(file_id.to_string());
@@ -238,26 +234,14 @@ impl Uploads {
         )
     }
 
-    /// Generates the key that this file will be available at, once uploaded.
-    ///
-    /// Also creates an entry in the database for this upload, to be followed by an 'upload' call later on.
-    #[tracing::instrument(skip(self))]
-    #[builder]
-    pub async fn preflight_upload(
+    /// Validate metadata and prepare a database record in memory.
+    fn prepare_upload(
         &self,
-
-        /// The username of the user uploading the file.
         uploader_username: String,
-
-        /// The name of the file.
         file_name: String,
-
-        /// The size of the file.
         file_size: NonZeroU64,
-
-        /// How long the file should be stored for.
-        expiry: std::time::Duration,
-    ) -> ServerResult<UploadId> {
+        expiry: Duration,
+    ) -> ServerResult<(UploadId, Upload)> {
         let upload_id = UploadIdDist::<8>.sample(&mut rand::rng());
 
         if file_size > self.max_allowed_file_size {
@@ -275,37 +259,35 @@ impl Uploads {
             });
         }
 
+        let now = chrono::Utc::now();
         let upload = Upload::builder()
             .uploader_username(uploader_username)?
             .upload_key(upload_id.clone())?
             .file_name(file_name)?
             .file_size(file_size)
-            .now(chrono::Utc::now())
+            .now(now)
             .expires_at(
-                chrono::Utc::now()
-                    .checked_add_signed(chrono::Duration::from_std(expiry)?)
+                now.checked_add_signed(chrono::Duration::from_std(expiry)?)
                     .ok_or(ServerError::OverflowError)?,
             )
             .build();
-        upload.insert(&self.db_pool).await?;
-
-        Ok(upload_id)
+        Ok((upload_id, upload))
     }
 
     /// Stream into a staging file whose contents and reservation are dropped on cancellation.
-    #[tracing::instrument(skip(self, upload_stream), fields(upload_id = %key), err)]
+    #[tracing::instrument(skip_all, err)]
     pub async fn upload<T>(
         self: &Arc<Self>,
-        key: UploadId,
+        username: String,
+        file_name: String,
         upload_size: NonZeroU64,
+        expiry: Duration,
         mut upload_stream: T,
-    ) -> ServerResult<()>
+    ) -> ServerResult<UploadId>
     where
         T: Stream<Item = ServerResult<axum::body::Bytes>> + Unpin + Send,
     {
-        if upload_size > self.max_allowed_file_size {
-            return Err(ServerError::FileTooBig);
-        }
+        let (key, upload) = self.prepare_upload(username, file_name, upload_size, expiry)?;
         let mut reservation = CacheReservation {
             used: Arc::clone(&self.size_of_files_on_disk),
             bytes: 0,
@@ -350,7 +332,7 @@ impl Uploads {
             finalizers.spawn(async move {
                 // The awaiting handler may disappear after the complete upload has arrived.
                 let result = service
-                    .publish(key, length, reservation, staging_path)
+                    .publish(upload, length, reservation, staging_path)
                     .await;
                 if let Err(error) = &result {
                     tracing::warn!(%error, "Could not finalize upload");
@@ -361,26 +343,20 @@ impl Uploads {
         }
         result_rx
             .await
-            .map_err(|_| ServerError::Internal("Upload finalization stopped".into()))?
+            .map_err(|_| ServerError::Internal("Upload finalization stopped".into()))??;
+        Ok(key)
     }
 
-    /// Publish a complete file under the same lock used by expiration.
+    /// Persist the complete file before making it visible in SQLite.
     async fn publish(
         &self,
-        key: UploadId,
+        mut upload: Upload,
         length: NonZeroU64,
         mut reservation: CacheReservation,
         staging_path: tempfile::TempPath,
     ) -> ServerResult<()> {
-        let _publication = self.publication.lock().await;
-        let mut upload = Upload::select_by_upload_key(&self.db_pool, key)
-            .await?
-            .ok_or(ServerError::NotFound)?;
         let now = chrono::Utc::now();
-        if upload.expires_at <= now
-            || upload.deleted_at.is_some()
-            || upload.file_name_on_disk.is_some()
-        {
+        if upload.expires_at <= now {
             return Err(ServerError::UploadExpired);
         }
         let file_id = uuid::Uuid::new_v4();
@@ -395,7 +371,7 @@ impl Uploads {
         upload.file_name_on_disk = Some(file_id);
         upload.file_size = length;
         upload.uploaded_at = Some(now);
-        if let Err(error) = upload.update(&self.db_pool).await {
+        if let Err(error) = upload.insert(&self.db_pool).await {
             match tokio::fs::remove_file(&path).await {
                 Ok(()) => {
                     reservation.bytes = length.get();
@@ -476,18 +452,12 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn cancelling_upload_returns_its_storage_and_removes_partial_file() {
-        let dir = tempfile::tempdir().expect("test directory");
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("database");
-        database::migrate(&pool).await.expect("migrate");
+    async fn service(pool: sqlx::SqlitePool, cache: &std::path::Path) -> Arc<Uploads> {
         let limit = NonZeroU64::new(4).expect("nonzero");
-        let uploads = Arc::new(
+        Arc::new(
             Uploads::builder()
                 .db_pool(pool)
-                .cache_directory(dir.path().to_path_buf())
+                .cache_directory(cache.to_path_buf())
                 .max_allowed_cache_size(limit)
                 .max_allowed_file_size(limit)
                 .min_time_to_live(Duration::from_secs(1))
@@ -496,56 +466,150 @@ mod tests {
                 .build()
                 .await
                 .expect("uploads"),
-        );
-        let key = uploads
-            .preflight_upload()
-            .uploader_username("test".into())
-            .file_name("test.txt".into())
-            .file_size(limit)
-            .expiry(Duration::from_secs(30))
-            .call()
-            .await
-            .expect("preflight");
+        )
+    }
 
+    async fn submit(
+        uploads: &Arc<Uploads>,
+        body: impl Stream<Item = ServerResult<axum::body::Bytes>> + Send + Unpin,
+    ) -> ServerResult<UploadId> {
+        uploads
+            .upload(
+                "test".into(),
+                "test.txt".into(),
+                NonZeroU64::new(4).expect("nonzero"),
+                Duration::from_secs(30),
+                body,
+            )
+            .await
+    }
+
+    fn contents() -> axum::body::Bytes {
+        axum::body::Bytes::from_static(b"test")
+    }
+
+    async fn upload_count(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM uploads")
+            .fetch_one(pool)
+            .await
+            .expect("count uploads")
+    }
+
+    #[tokio::test]
+    async fn cancelling_upload_returns_quota_without_publishing() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("database");
+        database::migrate(&pool).await.expect("migrate");
+        let uploads = service(pool.clone(), dir.path()).await;
         let (started_tx, started_rx) = oneshot::channel();
         let task = tokio::spawn({
             let uploads = Arc::clone(&uploads);
-            let key = key.clone();
             async move {
-                let input = stream::iter([Ok(axum::body::Bytes::from_static(b"test"))])
+                let input = stream::iter([Ok(contents())])
                     .chain(stream::once(async {
                         started_tx.send(()).expect("test waiting");
                         std::future::pending().await
                     }))
                     .boxed();
-                uploads.upload(key, limit, input).await
+                submit(&uploads, input).await
             }
         });
+
         tokio::time::timeout(Duration::from_secs(3), started_rx)
             .await
             .expect("upload started")
             .expect("chunk stored");
         assert_eq!(uploads.size_of_files_on_disk.load(Ordering::Relaxed), 4);
+        assert_eq!(upload_count(&pool).await, 0);
         task.abort();
         assert!(task.await.expect_err("upload cancelled").is_cancelled());
         assert_eq!(uploads.size_of_files_on_disk.load(Ordering::Relaxed), 0);
         assert!(dir.path().read_dir().expect("read cache").next().is_none());
-        assert!(matches!(
-            uploads.info(key.clone()).await,
-            Err(ServerError::NotFound)
-        ));
+        assert_eq!(upload_count(&pool).await, 0);
 
-        uploads
-            .upload(
-                key.clone(),
-                limit,
-                stream::iter([Ok(axum::body::Bytes::from_static(b"test"))]),
-            )
+        submit(&uploads, stream::iter([Ok(contents())]))
             .await
             .expect("subsequent upload can use the entire budget");
+    }
+
+    #[tokio::test]
+    async fn failed_insert_removes_the_complete_file_and_releases_quota() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("database");
+        database::migrate(&pool).await.expect("migrate");
+        sqlx::query("CREATE TRIGGER reject_upload BEFORE INSERT ON uploads BEGIN SELECT RAISE(ABORT, 'insert rejected'); END")
+            .execute(&pool).await.expect("install failure");
+        let uploads = service(pool.clone(), dir.path()).await;
+
+        assert!(matches!(
+            submit(&uploads, stream::iter([Ok(contents())])).await,
+            Err(ServerError::DatabaseError(_))
+        ));
+        assert_eq!(upload_count(&pool).await, 0);
+        assert_eq!(uploads.size_of_files_on_disk.load(Ordering::Relaxed), 0);
+        assert!(dir.path().read_dir().expect("read cache").next().is_none());
+
+        sqlx::query("DROP TRIGGER reject_upload")
+            .execute(&pool)
+            .await
+            .expect("remove failure");
+        submit(&uploads, stream::iter([Ok(contents())]))
+            .await
+            .expect("retry after database failure");
+    }
+
+    #[tokio::test]
+    async fn restarting_preserves_published_files_and_reclaims_interrupted_uploads() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let cache = dir.path().join("cache");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("uploads.sqlite"))
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(options.clone())
+            .await
+            .expect("database");
+        database::migrate(&pool).await.expect("migrate");
+        let uploads = service(pool.clone(), &cache).await;
+        let key = submit(&uploads, stream::iter([Ok(contents())]))
+            .await
+            .expect("publish file");
+        drop(uploads);
+        pool.close().await;
+
+        // Simulate a process stopping during a stream, and after moving a file before INSERT.
+        let staging = cache.join(format!("{STAGING_PREFIX}interrupted"));
+        let orphan = cache.join(uuid::Uuid::new_v4().to_string());
+        tokio::fs::write(&staging, b"partial")
+            .await
+            .expect("create staging file");
+        tokio::fs::write(&orphan, b"complete")
+            .await
+            .expect("create orphaned file");
+
+        let pool = sqlx::SqlitePool::connect_with(options)
+            .await
+            .expect("reopen database");
+        let uploads = service(pool.clone(), &cache).await;
+        assert!(!staging.exists() && !orphan.exists());
+        assert_eq!(upload_count(&pool).await, 1);
+        assert_eq!(uploads.size_of_files_on_disk.load(Ordering::Relaxed), 4);
+        let (_, mut download) = uploads
+            .download(key)
+            .await
+            .expect("published file survived restart");
         assert_eq!(
-            uploads.info(key).await.expect("complete upload").file_size,
-            limit
+            download
+                .next()
+                .await
+                .expect("download chunk")
+                .expect("read")
+                .as_ref(),
+            b"test"
         );
+        assert!(download.next().await.is_none());
     }
 }
