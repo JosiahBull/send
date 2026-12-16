@@ -29,7 +29,7 @@ jobs:
       - run: cargo audit
 
   configuration:
-    name: Workflow lint
+    name: Workflow and container checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -39,4 +39,33 @@ jobs:
       - name: Check workflow files
         uses: docker://rhysd/actionlint:1.7.12
         with:
-          args: -color
+          # GitHub supports queue: max, but actionlint 1.7.12 has not caught up.
+          args: >-
+            -color -ignore 'unexpected key "queue" for "concurrency" section'
+      - run: ./scripts/check-versions.sh
+      - run: SEND_ENV_FILE=.example.env docker compose --env-file .example.env config --quiet
+      - run: docker build --check .
+
+  container:
+    name: Container smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker build --tag send:ci .
+      - name: Start the image and check graceful shutdown
+        shell: bash
+        run: |
+          docker run --detach --name send-ci --env-file .example.env \
+            --env SERVER__HOST=0.0.0.0 \
+            --env DATABASE__URL=sqlite:///data/server.sqlite \
+            --env UPLOAD__CACHE_DIRECTORY=/data/cache \
+            --env OTEL_EXPORTER_OTLP_ENDPOINT= \
+            --publish 127.0.0.1:4000:4000 send:ci
+          trap 'docker logs send-ci; docker rm -f send-ci >/dev/null' EXIT
+          curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            --retry-delay 1 --max-time 2 http://127.0.0.1:4000/api/health
+          docker stop --time 40 send-ci
+          test "$(docker inspect --format '{{.State.ExitCode}}' send-ci)" = 0
