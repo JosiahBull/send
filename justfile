@@ -18,11 +18,6 @@ test:
     @cargo test
     @cargo +nightly udeps
 
-# Update the insta snapshots
-update-snapshots:
-    @cargo insta test
-    @cargo insta accept
-
 # Build the project & Create dockerfiles for the desired triple
 docker-build triple=(arch() + "-unknown-linux-musl"):
     #!/bin/bash

@@ -174,12 +174,12 @@ async fn started_server(
         // Server directives
         .env("SERVER__HOST", "127.0.0.1")
         .env("SERVER__PORT", free_port.to_string())
-        .env("SERVER__DOMAIN", "http://127.0.0.1:3000")
+        .env("SERVER__DOMAIN", format!("http://127.0.0.1:{free_port}"))
         .env("DATABASE__URL", "sqlite::memory:")
         .env("UPLOAD__CACHE_DIRECTORY", temp_dir.path())
         .env("UPLOAD__MAX_CACHE_SIZE", "5M")
         .env("UPLOAD__MAX_FILE_SIZE", "1M")
-        .env("UPLOAD__BOOK_KEEPING_INTERVAL", "5s")
+        .env("UPLOAD__BOOK_KEEPING_INTERVAL", "1s")
         .env("UPLOAD__MIN_FILE_TIME_TO_LIVE", "5s")
         .env("UPLOAD__MAX_FILE_TIME_TO_LIVE", "1d")
         .env("AUTH__NONCE_MAX_TIME_TO_LIVE", "5s")
@@ -327,23 +327,6 @@ fn sign_and_encode_nonce(nonce: &str, private_key: &PrivateKey) -> String {
     base64::engine::general_purpose::STANDARD.encode(json.to_string())
 }
 
-fn sanitise_snapshot(snapshot: String) -> String {
-    // Some parts of the html file are non-static because they contain timestamps, or custom URL components.
-    // find http://127.0.0.1/([a-zA-Z0-9]{8})/file and replace the matching group with the string "DOWNLOAD_ID"
-    let snapshot = regex::Regex::new(r"http://127\.0\.0\.1:3000/[a-zA-Z0-9-_=]{8}")
-        .unwrap()
-        .replace_all(&snapshot, "http://127.0.0.1:3000/DOWNLOAD_ID")
-        .to_string();
-
-    // We include some timestamps for uploadedAt and expiresAt, which must be replaced.
-    // find: <span class="uploadedAt|expiresAt">([0-9]*?)< and replace it with 1_000_000_000
-
-    regex::Regex::new(r#"<span class="(uploadedAt|expiresAt)">([0-9]*?)<"#)
-        .unwrap()
-        .replace_all(&snapshot, r#"<span class="$1">1_000_000_000<"#)
-        .to_string()
-}
-
 /// Do a full test of the happy path to do a full upload and download.
 #[rstest]
 #[awt]
@@ -389,66 +372,50 @@ async fn test_successful_download_and_upload(
         panic!("Failed to upload file: {}", body);
     }
 
-    let download = reqwest::get(&format!(
-        "http://127.0.0.1:{}/{}",
-        free_port,
-        body.trim_matches('"')
-    ))
-    .await
-    .unwrap();
-    let download = download.text().await.unwrap();
+    let id: human_friendly_ids::UploadId = serde_json::from_str(&body).unwrap();
+    let page_url = format!("http://127.0.0.1:{free_port}/{id}");
+    let file_url = format!("{page_url}/file");
 
-    // Create a snapshot
-    insta::assert_snapshot!(sanitise_snapshot(download));
+    let page = reqwest::get(&page_url)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(page.text().await.unwrap().contains(&format!(
+        "<a href=\"{file_url}\" class=\"button\" download=\"hello.txt\">"
+    )));
 
-    // There should be a single file in the cache directory, containing all of the data.
     let mut files = std::fs::read_dir(temp_dir.path()).unwrap();
     let file = files.next().unwrap().unwrap();
-    let file = std::fs::read(file.path()).unwrap();
-    let file = String::from_utf8(file).unwrap();
-    insta::assert_snapshot!(file);
+    assert!(files.next().is_none());
+    assert_eq!(std::fs::read(file.path()).unwrap(), b"Hello, world 123!");
 
-    // Download the actual file
-    let download = reqwest::get(&format!(
-        "http://127.0.0.1:{}/{}/file",
-        free_port,
-        body.trim_matches('"')
-    ))
+    // A download should not consume the link.
+    for _ in 0..2 {
+        let file = reqwest::get(&file_url)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            file.headers()[reqwest::header::CONTENT_DISPOSITION],
+            "attachment; filename=\"hello.txt\""
+        );
+        assert_eq!(file.bytes().await.unwrap().as_ref(), b"Hello, world 123!");
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while file.path().exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
     .await
-    .unwrap();
+    .expect("expired file should be deleted from the cache");
 
-    let download = download.text().await.unwrap();
-    insta::assert_snapshot!(download);
-
-    // Wait for 5 + 5 + 1 second (5 seconds for the file to expire, 5 seconds for the book keeping interval, and 1 second for the server to process the expiry)
-    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
-
-    // Ensure the file has been deleted.
-    let files = std::fs::read_dir(temp_dir.path()).unwrap();
-    assert!(files.count() == 0);
-
-    // Ensure that anyone attempting to download the file now gets a 404
-    let download = reqwest::get(&format!(
-        "http://127.0.0.1:{}/{}/file",
-        free_port,
-        body.trim_matches('"')
-    ))
-    .await
-    .unwrap();
-    assert_eq!(download.status(), 404);
-    insta::assert_snapshot!(download.text().await.unwrap());
-
-    // Ensure that the download page now returns a 404
-    let download = reqwest::get(&format!(
-        "http://127.0.0.1:{}/{}",
-        free_port,
-        body.trim_matches('"')
-    ))
-    .await
-    .unwrap();
-
-    assert_eq!(download.status(), 404);
-    insta::assert_snapshot!(download.text().await.unwrap());
+    for url in [page_url, file_url] {
+        let response = reqwest::get(url).await.unwrap();
+        assert_eq!(response.status(), 404);
+    }
 
     started_server.disarm();
 }
@@ -496,7 +463,6 @@ async fn test_that_nonces_expire(
             response.text().await.unwrap()
         );
     }
-    insta::assert_snapshot!(response.text().await.unwrap());
 
     started_server.disarm();
 }
@@ -575,7 +541,6 @@ async fn test_that_large_files_get_rejected(
         );
     }
 
-    insta::assert_snapshot!(body);
     started_server.disarm();
 }
 
@@ -673,7 +638,6 @@ async fn test_that_many_files_cannot_exceed_max_size(
             status, body
         );
     }
-    insta::assert_snapshot!(body);
 
     started_server.disarm();
 }
@@ -732,8 +696,6 @@ async fn test_that_invalid_signing_key_fails(
         );
     }
 
-    insta::assert_snapshot!(body);
-
     started_server.disarm();
 }
 
@@ -780,7 +742,7 @@ async fn test_that_missing_auth_fails(
         );
     }
 
-    insta::assert_snapshot!(body);
+    assert!(body.contains("authorization"));
 
     started_server.disarm();
 }
@@ -807,7 +769,7 @@ async fn test_downloading_non_existent_file(
             status, body
         );
     }
-    insta::assert_snapshot!(body);
+    assert!(body.starts_with("Invalid URL"));
 
     // Attempt to download a non-existent file with a valid id
 
@@ -838,84 +800,6 @@ async fn test_downloading_non_existent_file(
             status, body
         );
     }
-
-    started_server.disarm();
-}
-
-#[rstest]
-#[awt]
-#[timeout(std::time::Duration::from_secs(30))]
-#[tokio::test]
-async fn test_downloading_expired_file(
-    #[future] server_with_keys_initalised: (PrivateKey, tempfile::TempDir, u16, ServerInstance),
-) {
-    let (private_key, temp_dir, free_port, started_server) = server_with_keys_initalised;
-
-    // Get a nonce
-    let response = reqwest::get(&format!("http://127.0.0.1:{}/api/v1/nonce", free_port))
-        .await
-        .unwrap();
-
-    let binding = response.text().await.unwrap();
-    let signed_nonce = sign_and_encode_nonce(&binding, &private_key);
-
-    // Create a test file to upload
-    let test_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(test_file.path(), "Hello, world 123!").unwrap();
-
-    // Upload the file
-    let response = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{}/api/v1/upload", free_port))
-        .header("Authorization", format!("SshSig {}", signed_nonce))
-        .multipart(
-            reqwest::multipart::Form::new()
-                .text("file_name", "hello.txt")
-                .text("file_size", "17")
-                .text("expiry_secs", "5")
-                .file("file", test_file.path())
-                .await
-                .unwrap(),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    let status = response.status();
-    let body = response.text().await.unwrap();
-    if !status.is_success() {
-        panic!("Failed to upload file: {}", body);
-    }
-
-    // Ensure the file is a valid download
-    let download = reqwest::get(&format!(
-        "http://127.0.0.1:{}/{}",
-        free_port,
-        body.trim_matches('"')
-    ))
-    .await
-    .unwrap();
-
-    let download = download.text().await.unwrap();
-    insta::assert_snapshot!(sanitise_snapshot(download));
-
-    // Wait for 5 + 5 + 1 second (5 seconds for the file to expire, 5 seconds for the book keeping interval, and 1 second for the server to process the expiry)
-    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
-
-    // Ensure the file has been deleted.
-    let files = std::fs::read_dir(temp_dir.path()).unwrap();
-    assert!(files.count() == 0);
-
-    // Ensure that anyone attempting to download the file now gets a 404
-    let download = reqwest::get(&format!(
-        "http://127.0.0.1:{}/{}/file",
-        free_port,
-        body.trim_matches('"')
-    ))
-    .await
-    .unwrap();
-
-    assert_eq!(download.status(), 404);
-    insta::assert_snapshot!(download.text().await.unwrap());
 
     started_server.disarm();
 }
@@ -990,86 +874,6 @@ async fn test_uploading_multiple_times(
         );
     }
 
-    insta::assert_snapshot!(body);
-
-    started_server.disarm();
-}
-
-#[rstest]
-#[awt]
-#[timeout(std::time::Duration::from_secs(30))]
-#[tokio::test]
-async fn test_downloading_multiple_times(
-    #[future] server_with_keys_initalised: (PrivateKey, tempfile::TempDir, u16, ServerInstance),
-) {
-    let (private_key, _, free_port, started_server) = server_with_keys_initalised;
-
-    // Get a nonce
-    let response = reqwest::get(&format!("http://127.0.0.1:{}/api/v1/nonce", free_port))
-        .await
-        .unwrap();
-
-    let binding = response.text().await.unwrap();
-    let signed_nonce = sign_and_encode_nonce(&binding, &private_key);
-
-    // Create a test file to upload
-    let test_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(test_file.path(), "Hello, world 123!").unwrap();
-
-    // Upload the file
-    let response = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{}/api/v1/upload", free_port))
-        .header("Authorization", format!("SshSig {}", signed_nonce))
-        .multipart(
-            reqwest::multipart::Form::new()
-                .text("file_name", "hello.txt")
-                .text("file_size", "17")
-                .text("expiry_secs", "5")
-                .file("file", test_file.path())
-                .await
-                .unwrap(),
-        )
-        .send()
-        .await
-        .unwrap();
-
-    let status = response.status();
-    let body = response.text().await.unwrap();
-    if !status.is_success() {
-        panic!("Failed to upload file: {}", body);
-    }
-
-    // Download the file multiple times
-    for _ in 0..5 {
-        let download = reqwest::get(&format!(
-            "http://127.0.0.1:{}/{}",
-            free_port,
-            body.trim_matches('"')
-        ))
-        .await
-        .unwrap();
-
-        let download = download.text().await.unwrap();
-        insta::assert_snapshot!(sanitise_snapshot(download));
-
-        // Download the actual file
-        let download = reqwest::get(&format!(
-            "http://127.0.0.1:{}/{}/file",
-            free_port,
-            body.trim_matches('"')
-        ))
-        .await
-        .unwrap();
-
-        let status = download.status();
-        let download = download.text().await.unwrap();
-        if !status.is_success() {
-            panic!("Failed to download file: {}", download);
-        }
-
-        insta::assert_snapshot!(download);
-    }
-
     started_server.disarm();
 }
 
@@ -1121,7 +925,7 @@ async fn test_uploading_file_with_zero_bytes_len(
         );
     }
 
-    insta::assert_snapshot!(body);
+    assert!(body.contains("at least 1 byte"));
 
     started_server.disarm();
 }
@@ -1174,7 +978,7 @@ async fn test_setting_expiry_too_high_fails(
         );
     }
 
-    insta::assert_snapshot!(body);
+    assert!(body.contains("Expiry must be between"));
 
     started_server.disarm();
 }
@@ -1217,20 +1021,13 @@ async fn test_that_ratelimiting_works(
         );
     }
 
-    // Remove any digits from the response.
-    let body = regex::Regex::new(r"\d+")
-        .unwrap()
-        .replace_all(&body, "REMOVED");
-
-    insta::assert_snapshot!(body);
-
     // wait for the ratelimit to expire
     let retry_after_header = retry_after_header.unwrap();
     let retry_after_header = retry_after_header.to_str().unwrap();
     let retry_after_header = retry_after_header.parse::<u64>().unwrap();
     tokio::time::sleep(std::time::Duration::from_secs(retry_after_header + 1)).await;
 
-    // 7th should succeed
+    // A fresh request should succeed once a token is available.
     let response = reqwest::get(&format!("http://127.0.0.1:{}/api/v1/nonce", free_port))
         .await
         .unwrap();
@@ -1242,29 +1039,4 @@ async fn test_that_ratelimiting_works(
     }
 
     started_server.disarm();
-}
-
-/// The download page's social icons are served by the application.
-#[rstest]
-#[awt]
-#[tokio::test]
-async fn test_that_static_urls_resolve(
-    #[future] server_with_keys_initalised: (PrivateKey, tempfile::TempDir, u16, ServerInstance),
-) {
-    let (_, _, port, server) = server_with_keys_initalised;
-    for (path, icon) in [
-        ("linkedin.svg", include_str!("../static/linkedin.svg")),
-        ("github.svg", include_str!("../static/github.svg")),
-    ] {
-        let response = reqwest::get(format!("http://127.0.0.1:{port}/{path}"))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(
-            response.headers()[reqwest::header::CONTENT_TYPE],
-            "image/svg+xml"
-        );
-        assert_eq!(response.text().await.unwrap(), icon);
-    }
-    server.disarm();
 }

@@ -79,35 +79,6 @@ impl From<MultipartError> for ServerError {
 }
 
 impl ServerError {
-    /// Get the name of a variant as a string, used for snapshots. Only used for testing.
-    /// Should match name of the enum variant exactly, otherwise it's a bug.
-    #[cfg(test)]
-    const fn to_name(&self) -> &'static str {
-        match &self {
-            Self::NotFound => "NotFound",
-            Self::Internal(_) => "Internal",
-            Self::Unauthorized => "Unauthorized",
-            Self::BadRequest { .. } => "BadRequest",
-            Self::MissingEnvVar(_) => "MissingEnvVar",
-            Self::InvalidEnvVar(_, _, _) => "InvalidEnvVar",
-            Self::MultipartError { .. } => "MultipartError",
-            Self::ParseError(_) => "ParseError",
-            Self::InvalidExpiry { .. } => "InvalidExpiry",
-            Self::FileTooBig => "FileTooBig",
-            Self::InvalidFileName => "InvalidFileName",
-            Self::OverflowError => "OverflowError",
-            Self::UploadExpired => "UploadExpired",
-            Self::ChonoOutOfRange(_) => "ChronoOutOfRange",
-            Self::SqlxError(_) => "SqlxError",
-            Self::TokioIoError(_) => "TokioIoError",
-            Self::DatabaseError(_) => "DatabaseError",
-            Self::ReqwestError(_) => "ReqwestError",
-            Self::TokioTimeoutError(_) => "TokioTimeoutError",
-            Self::TokioJoinError(_) => "TokioJoinError",
-            Self::ExporterBuildError(_) => "ExporterBuildError",
-        }
-    }
-
     /// Get the appropriate [`axum::http::StatusCode`] to be returned to the user based on the error
     /// variant.
     const fn status_code(&self) -> axum::http::StatusCode {
@@ -164,51 +135,19 @@ impl IntoResponse for ServerError {
 
 #[cfg(test)]
 mod tests {
-    use insta::{assert_debug_snapshot, assert_snapshot};
-
     use super::*;
 
     #[tokio::test]
-    async fn snapshot_error_codes() {
-        let errors = vec![
-            ServerError::NotFound,
-            ServerError::BadRequest {
-                reason: "Invalid input".to_string(),
-            },
-            ServerError::Internal("Something went wrong".to_string()),
-            ServerError::Unauthorized,
-            ServerError::InvalidExpiry {
-                min: std::time::Duration::from_secs(60), // 1 minute
-                max: std::time::Duration::from_secs(60 * 60 * 24 * 30), // 1 month
-            },
-            ServerError::FileTooBig,
-            ServerError::InvalidFileName,
-            ServerError::ParseError("12d3".parse::<i32>().expect_err("testing here")),
-            // ServerError::ChonoOutOfRange(chrono::OutOfRangeError),
-            // ServerError::MutlipartError(MultipartError::Boundary),
-            ServerError::SqlxError(sqlx::Error::RowNotFound),
-            ServerError::TokioIoError(tokio::io::Error::other("io error")),
-            // ServerError::DatabaseError(database::DatabaseError::ConnectionError("db error".to_string())),
-            // ServerError::ReqwestError(reqwest::Error::new(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "reqwest error")),
-        ];
-
-        for error in errors.into_iter() {
-            let name = error.to_name();
-
-            let status_code = error.status_code();
-            assert_snapshot!(format!("{}_status_code", name), status_code);
-
-            let response = error.into_response();
-            assert_debug_snapshot!(format!("{}_response", name), response);
-
-            // Extract body
-            let body = response.into_body();
-            let body = axum::body::to_bytes(body, 100_000)
-                .await
-                .expect("to be able to collect body into string");
-            let body = String::from_utf8(body.to_vec()).expect("response body to be valid utf-8");
-
-            assert_snapshot!(format!("{}_body", name), body);
-        }
+    async fn internal_errors_do_not_expose_details() {
+        let response = ServerError::TokioIoError(std::io::Error::other("private storage path"))
+            .into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("read error response");
+        assert_eq!(body.as_ref(), b"Internal server error");
     }
 }

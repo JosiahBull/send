@@ -1,6 +1,0 @@
----
-source: crates/server/src/error.rs
-expression: body
-snapshot_kind: text
----
-File too big
