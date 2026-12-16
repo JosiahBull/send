@@ -1,7 +1,6 @@
 #![doc = include_str!("../README.md")]
 
 mod auth;
-mod build_info;
 mod config;
 mod error;
 mod extractors;
@@ -30,7 +29,12 @@ async fn main() -> ServerResult<()> {
     let env = std::env::vars().collect();
     let config = config::Config::from_env(&env)?;
     let telemetry = tracing_config::init()?;
-    tracing::info!("{}", build_info::BuildInfo::get_buildinfo());
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        commit = option_env!("VERGEN_GIT_SHA").unwrap_or("unknown"),
+        target = env!("VERGEN_CARGO_TARGET_TRIPLE"),
+        "Starting send"
+    );
 
     let result = run(config, async {
         tokio::select! {

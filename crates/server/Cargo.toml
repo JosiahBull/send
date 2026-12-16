@@ -87,7 +87,6 @@ tower_governor = { workspace = true, features = ["tracing"] }
 insta = { workspace = true }
 tracing-test = { workspace = true }
 httpmock = { workspace = true }
-mutants = { workspace = true }
 indexmap = { workspace = true }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
@@ -97,7 +96,7 @@ rstest = { workspace = true }
 itertools = { workspace = true }
 
 [build-dependencies]
-vergen = { workspace = true, features = ["build", "cargo", "rustc", "si", "cargo_metadata"] }
+vergen = { workspace = true, features = ["cargo"] }
 vergen-gitcl = { workspace = true }
 
 [lints]
