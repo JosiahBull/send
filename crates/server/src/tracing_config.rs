@@ -4,7 +4,8 @@
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::{LogExporter, SpanExporter};
 use opentelemetry_sdk::logs::SdkLoggerProvider;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider};
+use std::time::Duration;
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -20,8 +21,42 @@ fn init_logger_provider() -> ServerResult<SdkLoggerProvider> {
     Ok(provider)
 }
 
-/// Initialize the tracing layer.
-pub fn init_tracing() {
+/// Providers owned by the application until all application tasks have stopped.
+pub struct Telemetry {
+    /// OTLP trace pipeline.
+    tracer: SdkTracerProvider,
+    /// OTLP log pipeline.
+    logger: SdkLoggerProvider,
+}
+
+impl Telemetry {
+    /// Flush the providers on a blocking thread while Tokio can still drive the exporters.
+    pub async fn shutdown(self) {
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            const TIMEOUT: Duration = Duration::from_secs(5);
+            if let Err(error) = self.tracer.shutdown_with_timeout(TIMEOUT) {
+                tracing::warn!(%error, "Could not flush trace exporter");
+            }
+            if let Err(error) = self.logger.shutdown_with_timeout(TIMEOUT) {
+                tracing::warn!(%error, "Could not flush log exporter");
+            }
+        })
+        .await
+        {
+            tracing::warn!(%error, "Telemetry shutdown task failed");
+        }
+    }
+}
+
+/// Initialize stdout logging and, when configured, OTLP tracing and logs.
+pub fn init_tracing() -> Option<Telemetry> {
+    if std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_none_or(|endpoint| endpoint.is_empty()) {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .compact()
+            .init();
+        return None;
+    }
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
 
     // Tracing
@@ -104,4 +139,8 @@ pub fn init_tracing() {
 
     // Set the subscriber as the global default
     tracing::subscriber::set_global_default(subscriber).expect("Failed to set subscriber");
+    Some(Telemetry {
+        tracer: tracer_provider,
+        logger: log_provider,
+    })
 }

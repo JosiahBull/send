@@ -97,8 +97,18 @@ where
     T::Err: std::fmt::Debug,
 {
     let value = extract_field(multipart, field_name).await?;
-    let value = value.text().await.map_err(|e| ServerError::BadRequest {
-        reason: format!("Failed to read field: '{}' because of {:?}", field_name, e),
+    let mut value = value;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = value.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > 1024 {
+            return Err(ServerError::BadRequest {
+                reason: format!("Multipart field '{field_name}' exceeds 1024 bytes"),
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value = std::str::from_utf8(&bytes).map_err(|error| ServerError::BadRequest {
+        reason: format!("Failed to read field: '{field_name}' because of {error}"),
     })?;
     value.parse().map_err(|e| ServerError::BadRequest {
         reason: format!("Failed to parse field: '{}' because of {:?}", field_name, e),

@@ -5,7 +5,6 @@ members = ["crates/database", "crates/server", "crates/human-friendly-ids"]
 [workspace.dependencies]
 database = { path = "crates/database" }
 human-friendly-ids = { path = "crates/human-friendly-ids" }
-async-stream = "0.3.6"
 axum = "0.8.9"
 axum-extra = "0.12.6"
 axum-tracing-opentelemetry = "0.42.1"
