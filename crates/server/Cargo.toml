@@ -58,7 +58,6 @@ serde_json = { workspace = true }
 tokio-util = { workspace = true, features = ["rt", "io"] }
 ssh-key = { workspace = true, features = ["crypto"] }
 futures = { workspace = true }
-async-stream.workspace = true
 handlebars = { workspace = true }
 thiserror = { workspace = true }
 tempfile.workspace = true
