@@ -50,7 +50,6 @@ tempfile = "3.27.0"
 vergen = "10.1.0"
 vergen-gitcl = "10.1.0"
 libc = "0.2.191"
-rstest = "0.29.1"
 tower_governor = "0.8.0"
 
 # Insta recommends compiling with optimizations It takes longer on initial compile, but makes test
