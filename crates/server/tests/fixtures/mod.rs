@@ -19,6 +19,7 @@ pub struct Rig {
     keys: MockServer,
     key_request: usize,
     private_key: PrivateKey,
+    database: Option<tempfile::NamedTempFile>,
     cache: tempfile::TempDir,
     port: u16,
 }
@@ -58,13 +59,31 @@ impl Rig {
             keys,
             key_request,
             private_key,
+            database: None,
             cache: tempfile::tempdir().expect("create upload cache"),
             port,
         }
     }
 
+    pub async fn persistent() -> Self {
+        let mut rig = Self::new().await;
+        rig.database = Some(tempfile::NamedTempFile::new().expect("create upload database"));
+        rig
+    }
+
+    pub fn database_url(&self) -> String {
+        match &self.database {
+            Some(file) => format!("sqlite://{}", file.path().display()),
+            None => "sqlite::memory:".to_owned(),
+        }
+    }
+
     pub fn base(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("http://127.0.0.1:{}", self.port())
+    }
+
+    pub const fn port(&self) -> u16 {
+        self.port
     }
 
     pub fn cache(&self) -> &Path {
@@ -87,7 +106,7 @@ impl Rig {
             .env("SERVER__HOST", "127.0.0.1")
             .env("SERVER__PORT", self.port.to_string())
             .env("SERVER__DOMAIN", "http://127.0.0.1:3000")
-            .env("DATABASE__URL", "sqlite::memory:")
+            .env("DATABASE__URL", self.database_url())
             .env("UPLOAD__CACHE_DIRECTORY", self.cache())
             .env("UPLOAD__MAX_CACHE_SIZE", "5M")
             .env("UPLOAD__MAX_FILE_SIZE", "1M")
