@@ -1,6 +1,6 @@
 //! Routing, middleware, and HTTP handlers.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use crate::template::DownloadPageFields;
 use crate::{
@@ -12,6 +12,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{self, FromRequestParts, State},
+    http::{HeaderMap, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{any, get, post},
 };
@@ -21,11 +22,18 @@ use futures::TryStreamExt;
 use human_friendly_ids::UploadId;
 use reqwest::{
     Url,
-    header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, EXPIRES},
+    header::{
+        ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+        CONTENT_TYPE, ETAG, EXPIRES, IF_RANGE, RANGE,
+    },
 };
-use tokio_util::sync::CancellationToken;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
-use tower_http::{compression::CompressionLayer, timeout::RequestBodyTimeoutLayer};
+use tower_http::{
+    compression::{CompressionLayer, DefaultPredicate, Predicate, predicate::NotForContentType},
+    timeout::RequestBodyTimeoutLayer,
+};
 
 /// Global state shared for all requests.
 #[derive(Debug, Clone)]
@@ -99,31 +107,117 @@ async fn upload(
     Ok(Json(key))
 }
 
-/// Begin the download process for a given file.
-#[tracing::instrument(skip(state))]
+/// Resolve a single byte range to half-open offsets. An empty range is unsatisfiable.
+fn download_range(value: &str, size: u64) -> Option<Range<u64>> {
+    /// Accept decimal offsets larger than the representation without integer overflow.
+    fn offset(value: &str) -> Option<u64> {
+        (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| value.parse().unwrap_or(u64::MAX))
+    }
+
+    let (unit, range) = value.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") || range.contains(',') {
+        return None;
+    }
+    let (start, end) = range.split_once('-')?;
+    if start.is_empty() {
+        return Some(size.saturating_sub(offset(end)?)..size);
+    }
+
+    let start = offset(start)?;
+    let end = if end.is_empty() {
+        size
+    } else {
+        let last = offset(end)?;
+        if last < start {
+            return None;
+        }
+        last.saturating_add(1).min(size)
+    };
+    Some(start.min(size)..end)
+}
+
+/// Serve the full file or one byte range of the same representation.
+#[tracing::instrument(skip(state, headers))]
 #[axum::debug_handler]
 async fn download_stream(
     State(state): State<AppState>,
-    upload_id: extract::Path<UploadId>,
-) -> ServerResult<impl IntoResponse> {
-    let upload_id = upload_id.0;
-    let (upload, stream) = state.uploads.download(upload_id).await?;
+    extract::Path(upload_id): extract::Path<UploadId>,
+    method: Method,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    let (upload, mut file) = state.uploads.open_download(upload_id).await?;
+    let size = upload.file_size.get();
+    let tag = format!("\"{}\"", upload.id);
 
+    let range = if method == Method::GET
+        && headers
+            .get(IF_RANGE)
+            .is_none_or(|validator| validator.as_bytes() == tag.as_bytes())
+    {
+        let mut ranges = headers.get_all(RANGE).iter();
+        ranges
+            .next()
+            .filter(|_| ranges.next().is_none())
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| download_range(value, size))
+    } else {
+        None
+    };
+
+    let cache_control = "no-store, no-cache, max-age=0, must-revalidate, no-transform";
+    let (status, interval, content_range) = match range {
+        Some(interval) if interval.is_empty() => {
+            return Ok((
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [
+                    (ACCEPT_RANGES, "bytes".to_string()),
+                    (CONTENT_RANGE, format!("bytes */{size}")),
+                    (CACHE_CONTROL, cache_control.to_string()),
+                    (ETAG, tag),
+                ],
+            )
+                .into_response());
+        }
+        Some(interval) => {
+            let last = interval.end.saturating_sub(1);
+            let content_range = format!("bytes {}-{last}/{size}", interval.start);
+            (StatusCode::PARTIAL_CONTENT, interval, Some(content_range))
+        }
+        None => (StatusCode::OK, 0..size, None),
+    };
+
+    let length = interval.end.saturating_sub(interval.start);
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        if interval.start != 0 {
+            file.seek(SeekFrom::Start(interval.start)).await?;
+        }
+        Body::from_stream(ReaderStream::new(file.take(length)))
+    };
     let headers = [
+        (ACCEPT_RANGES, "bytes".to_string()),
         (CONTENT_TYPE, "application/octet-stream".to_string()),
-        (CONTENT_LENGTH, upload.file_size.to_string()),
+        (CONTENT_LENGTH, length.to_string()),
         (
             CONTENT_DISPOSITION,
             format!("attachment; filename=\"{}\"", upload.file_name),
         ),
-        (
-            CACHE_CONTROL,
-            "no-store, no-cache, max-age=0, must-revalidate".to_string(),
-        ),
+        (CACHE_CONTROL, cache_control.to_string()),
+        (ETAG, tag),
         (EXPIRES, "0".to_string()),
     ];
-
-    Ok((headers, Body::from_stream(stream)))
+    let mut response = (status, headers, body).into_response();
+    if let Some(content_range) = content_range {
+        response.headers_mut().insert(
+            CONTENT_RANGE,
+            content_range
+                .parse()
+                .expect("a byte range contains only ASCII"),
+        );
+    }
+    Ok(response)
 }
 
 /// Get the HTML for a given download page.
@@ -366,7 +460,11 @@ pub fn router(
                 .br(true)
                 .gzip(true)
                 .no_deflate()
-                .no_zstd(),
+                .no_zstd()
+                .compress_when(
+                    DefaultPredicate::new()
+                        .and(NotForContentType::const_new("application/octet-stream")),
+                ),
         )
         .layer(RequestBodyTimeoutLayer::new(
             std::time::Duration::from_secs(30),

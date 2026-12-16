@@ -952,3 +952,118 @@ async fn interrupted_upload_leaves_only_the_completed_file_after_restart() {
     .expect("upload restart scenario exceeded 30 seconds");
     rig.stop().await;
 }
+
+#[tokio::test]
+async fn resumes_downloads_with_byte_ranges() {
+    use reqwest::{StatusCode, header::*};
+
+    Rig::run(async |rig| {
+        let client = reqwest::Client::new();
+        let base = rig.base();
+        let nonce = client
+            .get(format!("{base}/api/v1/nonce"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let bytes = b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let id: String = client
+            .post(format!("{base}/api/v1/upload"))
+            .header(
+                AUTHORIZATION,
+                format!(
+                    "SshSig {}",
+                    sign_and_encode_nonce(&nonce, rig.private_key())
+                ),
+            )
+            .multipart(
+                reqwest::multipart::Form::new()
+                    .text("file_name", "resume.txt")
+                    .text("file_size", bytes.len().to_string())
+                    .text("expiry_secs", "60")
+                    .part("file", reqwest::multipart::Part::bytes(bytes.to_vec())),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let url = format!("{base}/{id}/file");
+
+        let full = client
+            .get(&url)
+            .header(ACCEPT_ENCODING, "gzip, br")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers()[ACCEPT_RANGES], "bytes");
+        assert!(!full.headers().contains_key(CONTENT_ENCODING));
+        let etag = full.headers()[ETAG].clone();
+        assert_eq!(full.bytes().await.unwrap().as_ref(), bytes);
+
+        for (range, start, end) in [
+            ("bytes=10-", 10, 62),
+            ("bytes=3-8", 3, 9),
+            ("bytes=-5", 57, 62),
+            ("bytes=60-999", 60, 62),
+        ] {
+            let response = client
+                .get(&url)
+                .header(RANGE, range)
+                .header(IF_RANGE, &etag)
+                .header(ACCEPT_ENCODING, "gzip, br")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+            assert_eq!(
+                response.headers()[CONTENT_RANGE],
+                format!("bytes {start}-{}/62", end - 1)
+            );
+            assert_eq!(
+                response.headers()[CONTENT_LENGTH],
+                (end - start).to_string()
+            );
+            assert!(!response.headers().contains_key(CONTENT_ENCODING));
+            assert_eq!(response.bytes().await.unwrap().as_ref(), &bytes[start..end]);
+        }
+
+        let response = client
+            .get(&url)
+            .header(RANGE, "bytes=62-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(response.headers()[CONTENT_RANGE], "bytes */62");
+
+        let response = client
+            .get(&url)
+            .header(RANGE, "bytes=10-")
+            .header(IF_RANGE, "\"old\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
+
+        let response = client
+            .head(&url)
+            .header(RANGE, "bytes=10-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_LENGTH], "62");
+        assert!(response.bytes().await.unwrap().is_empty());
+    })
+    .await;
+}
