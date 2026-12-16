@@ -1,14 +1,14 @@
 //! The build script for the server crate.
 
-use vergen::{BuildBuilder, CargoBuilder, Emitter, RustcBuilder, SysinfoBuilder};
-use vergen_gitcl::GitclBuilder;
+use vergen::{Build, Cargo, Emitter, Rustc, Sysinfo};
+use vergen_gitcl::Gitcl;
 
 fn main() {
-    let build = BuildBuilder::all_build().expect("Unable to get the build information");
-    let cargo = CargoBuilder::all_cargo().expect("Unable to get the cargo information");
-    let rustc = RustcBuilder::all_rustc().expect("Unable to get the rustc information");
-    let si = SysinfoBuilder::all_sysinfo().expect("Unable to get the sysinfo information");
-    let git = GitclBuilder::all_git().expect("Unable to get the git information");
+    let build = Build::all_build();
+    let cargo = Cargo::all_cargo();
+    let rustc = Rustc::all_rustc();
+    let si = Sysinfo::all_sysinfo();
+    let git = Gitcl::all_git();
 
     Emitter::default()
         .add_instructions(&build)

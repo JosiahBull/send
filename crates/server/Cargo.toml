@@ -17,6 +17,8 @@ human-friendly-ids = { workspace = true, features = ["serde"] }
 
 axum = { workspace = true, features = ["json", "multipart", "macros", "http2"] }
 chrono = { workspace = true, features = ["serde"] }
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["server-auto", "server-graceful", "service", "tokio"] }
 
 reqwest = { workspace = true, features = [
     "charset",
@@ -53,21 +55,22 @@ rand = { workspace = true }
 axum-extra = { workspace = true, features = ["typed-header", "typed-routing"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt", "io"] }
 ssh-key = { workspace = true, features = ["crypto"] }
 futures = { workspace = true }
-async-stream = { workspace = true }
+async-stream.workspace = true
 handlebars = { workspace = true }
 thiserror = { workspace = true }
+tempfile.workspace = true
 tower-http = { workspace = true, features = [
     "compression-br",
     "compression-gzip",
+    "timeout",
     "trace",
 ] }
 opentelemetry = { workspace = true }
+opentelemetry-http.workspace = true
 opentelemetry-otlp = { workspace = true, features = [
-    "serialize",
-    "reqwest-client",
     "grpc-tonic"
 ] }
 opentelemetry_sdk = { workspace = true, features = [
@@ -75,11 +78,9 @@ opentelemetry_sdk = { workspace = true, features = [
     "rt-tokio",
 ] }
 tracing-opentelemetry = { workspace = true }
-reqwest-middleware = { workspace = true, features = ["json"] }
 axum-tracing-opentelemetry = { workspace = true }
 opentelemetry-appender-tracing = { workspace = true }
 bon = { workspace = true }
-reqwest-tracing = { workspace = true, features = ["opentelemetry_0_31"] }
 tower_governor = { workspace = true, features = ["tracing"] }
 
 
@@ -89,7 +90,6 @@ tracing-test = { workspace = true }
 httpmock = { workspace = true }
 mutants = { workspace = true }
 indexmap = { workspace = true }
-tempfile = { workspace = true }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 regex = { workspace = true }
@@ -98,7 +98,7 @@ rstest = { workspace = true }
 itertools = { workspace = true }
 
 [build-dependencies]
-vergen = { workspace = true, features = ["build", "cargo", "rustc", "si"] }
+vergen = { workspace = true, features = ["build", "cargo", "rustc", "si", "cargo_metadata"] }
 vergen-gitcl = { workspace = true }
 
 [lints]

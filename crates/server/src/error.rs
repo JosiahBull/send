@@ -44,8 +44,6 @@ pub enum ServerError {
     OverflowError,
     #[error("Upload expired")]
     UploadExpired,
-    #[error("Invalid upload id: {reason}")]
-    InvalidUploadId { reason: String },
 
     // Wrapped errors
     #[error(transparent)]
@@ -53,7 +51,7 @@ pub enum ServerError {
     #[error(transparent)]
     ChonoOutOfRange(#[from] chrono::OutOfRangeError),
     #[error(transparent)]
-    MutlipartError(#[from] MultipartError),
+    MultipartError(MultipartError),
     #[error(transparent)]
     SqlxError(#[from] sqlx::Error),
     #[error(transparent)]
@@ -63,13 +61,21 @@ pub enum ServerError {
     #[error(transparent)]
     ReqwestError(#[from] reqwest::Error),
     #[error(transparent)]
-    ReqwestMiddlewareError(#[from] reqwest_middleware::Error),
-    #[error(transparent)]
     TokioTimeoutError(#[from] tokio::time::error::Elapsed),
     #[error(transparent)]
     TokioJoinError(#[from] tokio::task::JoinError),
     #[error(transparent)]
     ExporterBuildError(#[from] opentelemetry_otlp::ExporterBuildError),
+}
+
+impl From<MultipartError> for ServerError {
+    fn from(error: MultipartError) -> Self {
+        if error.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+            Self::FileTooBig
+        } else {
+            Self::MultipartError(error)
+        }
+    }
 }
 
 impl ServerError {
@@ -84,20 +90,18 @@ impl ServerError {
             Self::BadRequest { .. } => "BadRequest",
             Self::MissingEnvVar(_) => "MissingEnvVar",
             Self::InvalidEnvVar(_, _, _) => "InvalidEnvVar",
-            Self::MutlipartError { .. } => "MultipartError",
+            Self::MultipartError { .. } => "MultipartError",
             Self::ParseError(_) => "ParseError",
             Self::InvalidExpiry { .. } => "InvalidExpiry",
             Self::FileTooBig => "FileTooBig",
             Self::InvalidFileName => "InvalidFileName",
             Self::OverflowError => "OverflowError",
             Self::UploadExpired => "UploadExpired",
-            Self::InvalidUploadId { .. } => "InvalidUploadId",
             Self::ChonoOutOfRange(_) => "ChronoOutOfRange",
             Self::SqlxError(_) => "SqlxError",
             Self::TokioIoError(_) => "TokioIoError",
             Self::DatabaseError(_) => "DatabaseError",
             Self::ReqwestError(_) => "ReqwestError",
-            Self::ReqwestMiddlewareError(_) => "ReqwestMiddlewareError",
             Self::TokioTimeoutError(_) => "TokioTimeoutError",
             Self::TokioJoinError(_) => "TokioJoinError",
             Self::ExporterBuildError(_) => "ExporterBuildError",
@@ -114,20 +118,18 @@ impl ServerError {
             Self::BadRequest { .. } => axum::http::StatusCode::BAD_REQUEST,
             Self::MissingEnvVar(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::InvalidEnvVar(_, _, _) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Self::MutlipartError { .. } => axum::http::StatusCode::BAD_REQUEST,
+            Self::MultipartError { .. } => axum::http::StatusCode::BAD_REQUEST,
             Self::ParseError(_) => axum::http::StatusCode::BAD_REQUEST,
             Self::InvalidExpiry { .. } => axum::http::StatusCode::BAD_REQUEST,
             Self::FileTooBig => axum::http::StatusCode::PAYLOAD_TOO_LARGE,
             Self::InvalidFileName => axum::http::StatusCode::BAD_REQUEST,
             Self::OverflowError => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::UploadExpired => axum::http::StatusCode::BAD_REQUEST,
-            Self::InvalidUploadId { .. } => axum::http::StatusCode::BAD_REQUEST,
             Self::ChonoOutOfRange(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::SqlxError(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::TokioIoError(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::DatabaseError(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::ReqwestError(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Self::ReqwestMiddlewareError(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::TokioTimeoutError(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::TokioJoinError(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::ExporterBuildError(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,

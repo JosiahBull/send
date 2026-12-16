@@ -19,8 +19,8 @@ repos:
   - repo: local
     hooks:
       - id: cargo-fmt
-        name: Cargo Nightly Fmt
-        entry: cargo +nightly fmt -- --color always
+        name: Cargo Fmt
+        entry: cargo fmt -- --color always
         language: system
         types: [rust]
       - id: cargo-clippy

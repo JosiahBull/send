@@ -229,10 +229,6 @@ impl GithubKeys {
                 .build()
                 .expect("Failed to build reqwest::Client");
 
-            let client = reqwest_middleware::ClientBuilder::new(client)
-                .with(reqwest_tracing::TracingMiddleware::default())
-                .build();
-
             let cancel_token = cancel_token.child_token();
 
             async move {
@@ -412,16 +408,10 @@ impl GithubKeys {
     /// Verify a signed nonce and return the associated username if valid.
     #[tracing::instrument(skip(self), ret(level = "trace"))]
     pub async fn get_user(&self, nonce: &[u8; NONCE_LENGTH], signature: &SshSig) -> Option<String> {
-        // Check if the nonce is active
-        {
-            let mut inner = self.inner.write().await;
-            if let Some(instant) = inner.active_nonces.remove(nonce) {
-                if instant.elapsed() > self.nonce_time_to_live {
-                    return None;
-                }
-            } else {
-                return None;
-            }
+        // Consume the nonce, releasing the write lock before checking its age.
+        let instant = self.inner.write().await.active_nonces.remove(nonce)?;
+        if instant.elapsed() > self.nonce_time_to_live {
+            return None;
         }
         tracing::debug!("Nonce succesfully validated.");
 
@@ -567,7 +557,7 @@ mod tests {
             }])
             .build();
         let mut nonces = Vec::with_capacity(NUM_TO_GENERATE);
-        for _ in 0..nonces.len() {
+        for _ in 0..NUM_TO_GENERATE {
             nonces.push(keys.generate_nonce().await);
         }
 
