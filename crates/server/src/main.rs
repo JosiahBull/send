@@ -315,6 +315,24 @@ pub fn router(
                 build_response_for_static_file(include_bytes!("../static/styles.css"), "text/css")
             }),
         )
+        .route(
+            "/linkedin.svg",
+            get(|| async {
+                build_response_for_static_file(
+                    include_bytes!("../static/linkedin.svg"),
+                    "image/svg+xml",
+                )
+            }),
+        )
+        .route(
+            "/github.svg",
+            get(|| async {
+                build_response_for_static_file(
+                    include_bytes!("../static/github.svg"),
+                    "image/svg+xml",
+                )
+            }),
+        )
         // Fallback handlers
         .route("/404", get(static_404))
         .fallback(
@@ -370,7 +388,7 @@ async fn main() {
 
     let db_pool = sqlx::SqlitePool::connect(&config.database.url)
         .await
-        .unwrap_or_else(|_| panic!("Failed to connect to database at {}", &config.database.url));
+        .unwrap_or_else(|_| panic!("Failed to connect to database at {}", config.database.url));
 
     database::migrate(&db_pool)
         .await

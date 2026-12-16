@@ -90,7 +90,7 @@ impl ServerConfig {
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
         let host = env
             .get("SERVER__HOST")
-            .and_then(|s| if s.is_empty() { None } else { Some(s) })
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| ServerError::MissingEnvVar("SERVER__HOST"))?
             .parse::<Ipv4Addr>()
             .map_err(|e| {
@@ -105,7 +105,7 @@ impl ServerConfig {
 
         let port = env
             .get("SERVER__PORT")
-            .and_then(|s| if s.is_empty() { None } else { Some(s) })
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| ServerError::MissingEnvVar("SERVER__PORT"))?
             .parse::<u16>()
             .map_err(|e| {
@@ -120,7 +120,7 @@ impl ServerConfig {
 
         let domain = env
             .get("SERVER__DOMAIN")
-            .and_then(|s| if s.is_empty() { None } else { Some(s) })
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| ServerError::MissingEnvVar("SERVER__DOMAIN"))?
             .parse::<Url>()
             .map_err(|e| {
@@ -185,7 +185,7 @@ impl DatabaseConfig {
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
         let url = env
             .get("DATABASE__URL")
-            .and_then(|s| if s.is_empty() { None } else { Some(s) })
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| ServerError::MissingEnvVar("DATABASE__URL"))?
             .clone();
 
@@ -255,50 +255,41 @@ impl UploadConfig {
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
         let cache_directory = env
             .get("UPLOAD__CACHE_DIRECTORY")
-            .and_then(|s| if s.is_empty() { None } else { Some(s) })
-            .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__CACHE_DIRECTORY"))?
-            .parse::<PathBuf>()
-            .map_err(|e| {
-                ServerError::InvalidEnvVar(
-                    "UPLOAD__CACHE_DIRECTORY",
-                    env.get("UPLOAD__CACHE_DIRECTORY")
-                        .expect("already checked to be present")
-                        .clone(),
-                    e.to_string(),
-                )
-            })?;
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .ok_or(ServerError::MissingEnvVar("UPLOAD__CACHE_DIRECTORY"))?;
 
         let max_cache_size_bytes = parse_size(
             env.get("UPLOAD__MAX_CACHE_SIZE")
-                .and_then(|s| if s.is_empty() { None } else { Some(s) })
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__MAX_CACHE_SIZE"))?,
             "UPLOAD__MAX_CACHE_SIZE",
         )?;
 
         let max_file_size_bytes = parse_size(
             env.get("UPLOAD__MAX_FILE_SIZE")
-                .and_then(|s| if s.is_empty() { None } else { Some(s) })
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__MAX_FILE_SIZE"))?,
             "UPLOAD__MAX_FILE_SIZE",
         )?;
 
         let book_keeping_interval = parse_time(
             env.get("UPLOAD__BOOK_KEEPING_INTERVAL")
-                .and_then(|s| if s.is_empty() { None } else { Some(s) })
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__BOOK_KEEPING_INTERVAL"))?,
             "UPLOAD__BOOK_KEEPING_INTERVAL",
         )?;
 
         let min_file_time_to_live = parse_time(
             env.get("UPLOAD__MIN_FILE_TIME_TO_LIVE")
-                .and_then(|s| if s.is_empty() { None } else { Some(s) })
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__MIN_FILE_TIME_TO_LIVE"))?,
             "UPLOAD__MIN_FILE_TIME_TO_LIVE",
         )?;
 
         let max_file_time_to_live = parse_time(
             env.get("UPLOAD__MAX_FILE_TIME_TO_LIVE")
-                .and_then(|s| if s.is_empty() { None } else { Some(s) })
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__MAX_FILE_TIME_TO_LIVE"))?,
             "UPLOAD__MAX_FILE_TIME_TO_LIVE",
         )?;
@@ -369,21 +360,21 @@ impl AuthConfig {
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
         let nonce_max_time_to_live = parse_time(
             env.get("AUTH__NONCE_MAX_TIME_TO_LIVE")
-                .and_then(|s| if s.is_empty() { None } else { Some(s) })
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| ServerError::MissingEnvVar("AUTH__NONCE_MAX_TIME_TO_LIVE"))?,
             "AUTH__NONCE_MAX_TIME_TO_LIVE",
         )?;
 
         let key_refresh_interval = parse_time(
             env.get("AUTH__KEY_REFRESH_INTERVAL")
-                .and_then(|s| if s.is_empty() { None } else { Some(s) })
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| ServerError::MissingEnvVar("AUTH__KEY_REFRESH_INTERVAL"))?,
             "AUTH__KEY_REFRESH_INTERVAL",
         )?;
 
         let max_number_of_keys_per_user = env
             .get("AUTH__MAX_NUMBER_OF_KEYS_PER_USER")
-            .and_then(|s| if s.is_empty() { None } else { Some(s) })
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| ServerError::MissingEnvVar("AUTH__MAX_NUMBER_OF_KEYS_PER_USER"))?
             .parse::<usize>()
             .map_err(|e| {
@@ -398,7 +389,7 @@ impl AuthConfig {
 
         let max_time_allowed_since_refresh = parse_time(
             env.get("AUTH__MAX_TIME_ALLOWED_SINCE_REFRESH")
-                .and_then(|s| if s.is_empty() { None } else { Some(s) })
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     ServerError::MissingEnvVar("AUTH__MAX_TIME_ALLOWED_SINCE_REFRESH")
                 })?,
@@ -504,7 +495,7 @@ impl RateLimitConfig {
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
         let bucket_size: NonZeroU32 = env
             .get("RATE_LIMIT__BUCKET_SIZE")
-            .and_then(|s| if s.is_empty() { None } else { Some(s) })
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| ServerError::MissingEnvVar("RATE_LIMIT__BUCKET_SIZE"))?
             .parse::<u32>()
             .map_err(|e| {
@@ -529,7 +520,7 @@ impl RateLimitConfig {
 
         let duration_between_refill = parse_time(
             env.get("RATE_LIMIT__REFILL_INTERVAL")
-                .and_then(|s| if s.is_empty() { None } else { Some(s) })
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| ServerError::MissingEnvVar("RATE_LIMIT__REFILL_INTERVAL"))?,
             "RATE_LIMIT__REFILL_INTERVAL",
         )?;
@@ -619,30 +610,29 @@ fn parse_size(size_str: &str, variable_name: &'static str) -> ServerResult<NonZe
 /// assert_eq!(time.unwrap_err().to_string(), "Unsupported unit: H");
 /// ```
 fn parse_time(time_str: &str, variable_name: &'static str) -> ServerResult<std::time::Duration> {
-    let (value, unit) = time_str
-        .trim()
-        .split_at(time_str.len().checked_sub(1).ok_or_else(|| {
-            ServerError::InvalidEnvVar(
-                variable_name,
-                time_str.to_string(),
-                "Length too short".to_string(),
-            )
-        })?);
-    let value: u64 = value.parse::<u64>().map_err(|e| {
-        ServerError::InvalidEnvVar(variable_name, time_str.to_string(), e.to_string())
-    })?;
-    let seconds = match unit.to_lowercase().as_str() {
-        "s" => Ok(value),
-        "m" => Ok(value.checked_mul(60).expect("Time overflow")),
-        "h" => Ok(value.checked_mul(60 * 60).expect("Time overflow")),
-        "d" => Ok(value.checked_mul(60 * 60 * 24).expect("Time overflow")),
-        got => Err(ServerError::InvalidEnvVar(
-            variable_name,
-            time_str.to_string(),
-            format!("Unsupported unit: {}", got),
-        )),
-    }?;
-
+    let invalid = |reason: &str| {
+        ServerError::InvalidEnvVar(variable_name, time_str.to_string(), reason.to_string())
+    };
+    let trimmed = time_str.trim();
+    let (index, unit) = trimmed
+        .char_indices()
+        .next_back()
+        .ok_or_else(|| invalid("Length too short"))?;
+    let (value, _) = trimmed.split_at(index);
+    let value = value
+        .parse::<NonZeroU64>()
+        .map_err(|error| invalid(&error.to_string()))?;
+    let factor = match unit.to_ascii_lowercase() {
+        's' => 1,
+        'm' => 60,
+        'h' => 60 * 60,
+        'd' => 60 * 60 * 24,
+        other => return Err(invalid(&format!("Unsupported unit: {other}"))),
+    };
+    let seconds = value
+        .get()
+        .checked_mul(factor)
+        .ok_or_else(|| invalid("Time overflow"))?;
     Ok(std::time::Duration::from_secs(seconds))
 }
 

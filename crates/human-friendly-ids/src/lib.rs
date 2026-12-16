@@ -92,7 +92,7 @@ mod tests {
                 .collect::<String>();
 
             // Try and decode it - should not panic.
-            UploadId::try_from(string.clone());
+            UploadId::try_from(string);
         }
     }
 
@@ -107,7 +107,7 @@ mod tests {
                 .collect::<String>();
 
             // Try and decode it - should not panic.
-            UploadId::try_from(string.clone());
+            UploadId::try_from(string);
         }
     }
 

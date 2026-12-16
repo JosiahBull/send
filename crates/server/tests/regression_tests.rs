@@ -12,7 +12,7 @@ use std::io::Read;
 
 use assert_cmd::cargo_bin;
 use base64::Engine;
-use httpmock::{Mock, MockExt, MockServer};
+use httpmock::{Mock, MockServer};
 use rstest::{fixture, rstest};
 use ssh_key::{
     PrivateKey, PublicKey,
@@ -72,7 +72,17 @@ impl Drop for ServerInstance {
             libc::kill(process.id() as i32, libc::SIGINT);
         }
 
-        let output = process.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        let output = loop {
+            if let Some(status) = process.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _kill_result = process.kill();
+                break process.wait().unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
         let stdout = stdout_drainer
             .take()
             .expect("To always be Some")
@@ -84,11 +94,15 @@ impl Drop for ServerInstance {
             .join()
             .unwrap();
 
-        if !output.success() | *armed || stderr.contains("panic") || stderr.contains("panicked") {
-            panic!(
-                "Server exited with status: {}\nstdout:\n{}\nstderr:\n{}",
-                output, stdout, stderr
+        if !output.success() || *armed || stderr.contains("panic") || stderr.contains("panicked") {
+            let diagnostic = format!(
+                "Server exited with status: {output}\nstdout:\n{stdout}\nstderr:\n{stderr}"
             );
+            if std::thread::panicking() {
+                eprintln!("{diagnostic}");
+            } else {
+                panic!("{diagnostic}");
+            }
         }
     }
 }
@@ -1230,31 +1244,27 @@ async fn test_that_ratelimiting_works(
     started_server.disarm();
 }
 
-/// In download.hbs we link to some static files hosted by someone else. these must always be live -
-/// otherwise we want to fail the test suite so we know to update the files.
-/// Simple regression test.
+/// The download page's social icons are served by the application.
+#[rstest]
+#[awt]
 #[tokio::test]
-async fn test_that_static_urls_resolve() {
-    let links = vec![
-        "https://cdn.jsdelivr.net/npm/simple-icons/icons/linkedin.svg",
-        "https://cdn.jsdelivr.net/npm/simple-icons/icons/github.svg",
-    ];
-
-    let client = reqwest::Client::new();
-    for link in links {
-        let link: reqwest::Url = link.parse().unwrap();
-        let response = client.get(link.clone()).send().await.unwrap();
+async fn test_that_static_urls_resolve(
+    #[future] server_with_keys_initalised: (PrivateKey, tempfile::TempDir, u16, ServerInstance),
+) {
+    let (_, _, port, server) = server_with_keys_initalised;
+    for (path, icon) in [
+        ("linkedin.svg", include_str!("../static/linkedin.svg")),
+        ("github.svg", include_str!("../static/github.svg")),
+    ] {
+        let response = reqwest::get(format!("http://127.0.0.1:{port}/{path}"))
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
-
-        // snapshot using insta
-        let bytes = response.text().await.unwrap();
-        insta::assert_snapshot!(
-            format!(
-                "{}-{}",
-                link.host_str().unwrap(),
-                link.path_segments().unwrap().last().unwrap()
-            ),
-            bytes
+        assert_eq!(
+            response.headers()[reqwest::header::CONTENT_TYPE],
+            "image/svg+xml"
         );
+        assert_eq!(response.text().await.unwrap(), icon);
     }
+    server.disarm();
 }

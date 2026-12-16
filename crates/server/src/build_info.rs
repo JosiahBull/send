@@ -42,10 +42,12 @@ impl BuildInfo {
         Self {
             build_date: String::from(env!("VERGEN_BUILD_DATE")),
             build_timestamp: String::from(env!("VERGEN_BUILD_TIMESTAMP")),
-            git_branch: String::from(env!("VERGEN_GIT_BRANCH")),
-            git_commit_timestamp: String::from(env!("VERGEN_GIT_COMMIT_TIMESTAMP")),
-            git_describe: String::from(env!("VERGEN_GIT_DESCRIBE")),
-            git_sha: String::from(env!("VERGEN_GIT_SHA")),
+            git_branch: String::from(option_env!("VERGEN_GIT_BRANCH").unwrap_or("unknown")),
+            git_commit_timestamp: String::from(
+                option_env!("VERGEN_GIT_COMMIT_TIMESTAMP").unwrap_or("unknown"),
+            ),
+            git_describe: String::from(option_env!("VERGEN_GIT_DESCRIBE").unwrap_or("unknown")),
+            git_sha: String::from(option_env!("VERGEN_GIT_SHA").unwrap_or("unknown")),
             debug: String::from(env!("VERGEN_CARGO_DEBUG")),
             features: String::from(env!("VERGEN_CARGO_FEATURES")),
             opt_level: String::from(env!("VERGEN_CARGO_OPT_LEVEL")),
