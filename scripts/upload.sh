@@ -39,6 +39,10 @@ while [ $# -gt 0 ]; do
             domain="$2"
             shift
             ;;
+        -f|--file)
+            file_to_upload="$2"
+            shift
+            ;;
         --install)
             do_install="true"
             ;;
@@ -87,13 +91,13 @@ if [ -n "$do_install" ]; then
     exit 0
 fi
 
-if [ -z "$key" ] || [ -z "$file_to_upload" ]; then
+if [ -z "$key" ] || [ -z "$domain" ] || [ -z "$file_to_upload" ]; then
     echo "$help_text" >&2
     exit 1
 fi
 
 if [ -z "$rename_file" ]; then
-    rename_file=$(basename $file_to_upload)
+    rename_file=$(basename "$file_to_upload")
 fi
 
 # If file does not exist, throw an error.
@@ -154,17 +158,18 @@ if [ $expiry_secs -eq 0 ]; then
 fi
 
 # Get the nonce from the server
-nonce=$(curl -s -X GET $domain/api/v1/nonce)
-nonce=$(echo -n $nonce | sed 's/^"\(.*\)"$/\1/')
+domain=${domain%/}
+nonce=$(curl --fail --silent --show-error "$domain/api/v1/nonce")
+nonce=$(printf %s "$nonce" | sed 's/^"\(.*\)"$/\1/')
 
 # Generate the signature using our private key
-signature=$(echo -n $nonce | base64 -d | ssh-keygen -Y sign -n file -f $key 2>/dev/null | tr -d '\n')
+signature=$(printf %s "$nonce" | base64 -d | ssh-keygen -Y sign -n file -f "$key" 2>/dev/null | tr -d '\n')
 
 # Encode the response as a JSON object
 json="{\"nonce\":\"$nonce\",\"signature\":\"$signature\"}"
 
 # Encode into base64
-json=$(echo -n $json | base64)
+json=$(printf %s "$json" | base64 | tr -d '\r\n')
 
 # Determine the file size in a cross-platform way
 if [[ "$OSTYPE" == "darwin"* ]]; then
@@ -178,12 +183,12 @@ response=$(curl -s \
     -w "%{http_code}" \
     --header "Authorization: SshSig $json" \
     --header "Content-Type: multipart/form-data" \
-    -F "file_name=$rename_file" \
+    --form-string "file_name=$rename_file" \
     -F "file_size=$file_size" \
-    -F "expiry_secs=$expiry" \
+    -F "expiry_secs=$expiry_secs" \
     -F "file=@$file_to_upload" \
     -X POST \
-    $domain/api/v1/upload
+    "$domain/api/v1/upload"
 )
 http_code=${response: -3}
 response=${response:0:${#response}-3}
@@ -203,13 +208,13 @@ if [ "$http_code" -ne 200 ]; then
 fi
 
 # strip the leading and trailing " from the response
-response=$(echo $response | sed 's/^"\(.*\)"$/\1/')
+response=$(printf %s "$response" | sed 's/^"\(.*\)"$/\1/')
 url="$domain/$response"
 
 echo "$url"
 
 # If the command "clipboard-copy" is available, copy the response to the clipboard
 if command -v clipboard-copy &> /dev/null; then
-    echo -n $url | clipboard-copy
+    printf %s "$url" | clipboard-copy
     echo "URL copied to clipboard"
 fi

@@ -5,7 +5,7 @@ A file transfer tool for sharing files over the internet.
 ## One-time use to send a file
 
 ```bash
-curl https://raw.githubusercontent.com/JosiahBull/send/main/scripts/upload.sh | bash -s -- --key ~/.ssh/id_ed25519 -f <file>
+curl https://raw.githubusercontent.com/JosiahBull/send/main/scripts/upload.sh | bash -s -- --key ~/.ssh/id_ed25519 --domain https://send.example.com -f <file>
 ```
 
 ## Permanent installation
