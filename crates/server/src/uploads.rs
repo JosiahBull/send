@@ -18,7 +18,7 @@ use human_friendly_ids::{UploadId, UploadIdDist};
 use rand::distr::Distribution;
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
-use tokio_util::{io::ReaderStream, sync::CancellationToken};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{ServerError, ServerResult};
 
@@ -413,14 +413,8 @@ impl Uploads {
         Ok(upload)
     }
 
-    /// Downloads the file at the given key.
-    pub async fn download(
-        &self,
-        key: UploadId,
-    ) -> ServerResult<(
-        Upload,
-        impl Stream<Item = ServerResult<axum::body::Bytes>> + use<>,
-    )> {
+    /// Open the file for a currently available upload.
+    pub async fn open_download(&self, key: UploadId) -> ServerResult<(Upload, tokio::fs::File)> {
         let upload = self.info(key).await?;
 
         let file_name_on_disk = match upload.file_name_on_disk {
@@ -438,17 +432,14 @@ impl Uploads {
             }
         })?;
 
-        Ok((
-            upload,
-            ReaderStream::new(file).map(|chunk| chunk.map_err(ServerError::from)),
-        ))
+        Ok((upload, file))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use futures::stream;
-    use tokio::sync::oneshot;
+    use tokio::{io::AsyncReadExt, sync::oneshot};
 
     use super::*;
 
@@ -598,18 +589,14 @@ mod tests {
         assert_eq!(upload_count(&pool).await, 1);
         assert_eq!(uploads.size_of_files_on_disk.load(Ordering::Relaxed), 4);
         let (_, mut download) = uploads
-            .download(key)
+            .open_download(key)
             .await
             .expect("published file survived restart");
-        assert_eq!(
-            download
-                .next()
-                .await
-                .expect("download chunk")
-                .expect("read")
-                .as_ref(),
-            b"test"
-        );
-        assert!(download.next().await.is_none());
+        let mut bytes = Vec::new();
+        download
+            .read_to_end(&mut bytes)
+            .await
+            .expect("read download");
+        assert_eq!(bytes, b"test");
     }
 }
