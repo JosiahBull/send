@@ -105,7 +105,7 @@ impl Rig {
             // Server directives
             .env("SERVER__HOST", "127.0.0.1")
             .env("SERVER__PORT", self.port.to_string())
-            .env("SERVER__DOMAIN", "http://127.0.0.1:3000")
+            .env("SERVER__DOMAIN", self.base())
             .env("DATABASE__URL", self.database_url())
             .env("UPLOAD__CACHE_DIRECTORY", self.cache())
             .env("UPLOAD__MAX_CACHE_SIZE", "5M")

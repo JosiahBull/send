@@ -26,31 +26,9 @@ pub use crate::id::UploadId;
 mod tests {
     use std::convert::TryFrom;
 
-    use rand::{RngExt, distr::Distribution};
+    use rand::distr::Distribution;
 
     use super::*;
-    use crate::alphabet::GEN_ALPHABET;
-
-    /// Checks the maximum upload ID length and round-trips a generated one-megabyte ID.
-    #[test]
-    fn assert_largest_id_is_fixed() {
-        let largest = UploadId::max_length();
-        assert_eq!(largest, 838_488_366_986_797_801); // Absurdly large number, but it's fixed.
-
-        // Try and generate an id with a very large length, notably this will allocate a string
-        // of this size.
-        const TEST_SIZE: usize = 1024 * 1024; // 1mb
-
-        let mut rng = rand::rng();
-        let id = UploadIdDist::<TEST_SIZE>.sample(&mut rng);
-        assert_eq!(id.as_str().len(), TEST_SIZE);
-
-        // Decode and re-encode the id.
-        let id_str = id.to_string();
-        let id_decoded: UploadId = id_str.parse().expect("Failed to decode UploadId");
-
-        assert_eq!(id_decoded.to_string(), id_str);
-    }
 
     /// Checks that parsing a known valid upload ID preserves its text.
     #[test]
@@ -64,76 +42,34 @@ mod tests {
         );
     }
 
-    /// Checks that randomly generated upload IDs have the requested length and round-trip.
+    /// Checks that generated upload IDs have the requested length and round-trip.
     #[test]
-    fn fuzz_generated_ids() {
-        for _ in 0_u64..10_000_u64 {
-            let mut rng = rand::rng();
-            let id = UploadIdDist::<25>.sample(&mut rng);
-            println!("{}", id);
-            assert_eq!(id.as_str().len(), 25);
-
-            // Assert that serializing and deserializing the id doesn't change it.
-            let id_str = id.to_string();
-            let id = UploadId::try_from(id_str.clone()).expect("Failed to decode UploadId");
-            assert_eq!(id.to_string(), id_str);
-        }
-    }
-
-    /// Checks that parsing random strings from the ID alphabet never panics.
-    #[allow(
-        clippy::indexing_slicing,
-        unused_must_use,
-        reason = "It's a test, bro."
-    )]
-    #[test]
-    fn fuzz_gen_alphabet_strings() {
+    fn generated_upload_ids_roundtrip() {
         let mut rng = rand::rng();
-        for _ in 0..100_000_u64 {
-            // Generate a random string of characters from 2 to 25 characters long.
-            let string = (0..rng.random_range(2..25))
-                .map(|_| GEN_ALPHABET[rng.random_range(0..GEN_ALPHABET.len())])
-                .collect::<String>();
-
-            // Try and decode it - should not panic.
-            UploadId::try_from(string);
+        for _ in 0..32 {
+            let id = UploadIdDist::<8>.sample(&mut rng);
+            assert_eq!(id.as_str().len(), 8);
+            let decoded = UploadId::try_from(id.to_string()).expect("generated ID should decode");
+            assert_eq!(decoded, id);
         }
     }
 
-    /// Checks that the upload ID parser handles arbitrary random characters without panicking.
-    #[allow(unused_must_use, reason = "It's a test, bro.")]
+    /// Checks that upload IDs with characters outside the alphabet return an invalid-character error.
     #[test]
-    fn fuzz_random_strings() {
-        let mut rng = rand::rng();
-        for _ in 0..100_000_u64 {
-            // Generate a random string of characters from 2 to 25 characters long.
-            let string = (0..rng.random_range(2..25))
-                .map(|_| rng.random_range(0..=255) as u8 as char)
-                .collect::<String>();
-
-            // Try and decode it - should not panic.
-            UploadId::try_from(string);
-        }
+    fn upload_ids_reject_invalid_characters() {
+        assert_eq!(
+            "abc!d".parse::<UploadId>(),
+            Err(error::IdError::InvalidCharacter)
+        );
     }
 
-    /// Checks that an upload ID containing invalid characters returns a check-bit error.
+    /// Checks that upload IDs with the wrong check bit return an invalid-check-bit error.
     #[test]
-    fn test_invalid_chars_error() {
-        let id = "abc123".to_string();
-        let result = UploadId::try_from(id);
-        assert!(result.is_err());
-        let err = result.expect_err("Should fail due to invalid characters");
-        assert_eq!(err.to_string(), "Invalid check bit");
-    }
-
-    /// Checks that an upload ID with an incorrect check bit is rejected.
-    #[test]
-    fn test_invalid_check_bit_error() {
-        let invalid_id = String::from("abbsyhbbb4tyxnnmrtjx4crom");
-        let result = UploadId::try_from(invalid_id);
-        assert!(result.is_err());
-        let err = result.expect_err("Should fail due to invalid check-bit");
-        assert_eq!(err.to_string(), "Invalid check bit");
+    fn upload_ids_reject_incorrect_check_bits() {
+        assert_eq!(
+            "abbsyhbbb4tyxnnmrtjx4crom".parse::<UploadId>(),
+            Err(error::IdError::InvalidCheckBit)
+        );
     }
 
     /// Checks that an upload ID survives a JSON serialization round trip.

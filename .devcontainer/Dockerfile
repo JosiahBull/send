@@ -36,7 +36,6 @@ RUN rustup toolchain install nightly
 
 # TODO: move to base image.
 RUN cargo install --locked sqlx-cli
-RUN cargo install --locked cargo-insta
 
 # Install docker + docker compose so we can start containers for testing inside of our devcontainer
 RUN install -m 0755 -d /etc/apt/keyrings

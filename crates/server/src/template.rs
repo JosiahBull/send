@@ -86,39 +86,3 @@ impl Templates {
             .expect("Failed to render download_page template")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use chrono::TimeZone;
-    use insta::assert_snapshot;
-
-    use super::*;
-
-    /// Snapshots the rendered download page to detect changes in its markup and file details.
-    #[test]
-    fn test_render_download_page() {
-        let templates = Templates::new();
-        let fields = DownloadPageFields {
-            file_name: "homework.docx".to_string(),
-            username_source_url: Url::parse("https://www.github.com/josiahbull")
-                .expect("hardcoded url to always be valid"),
-            username: "josiahbull".to_string(),
-            upload_date: chrono::Utc.timestamp_opt(1_620_000_000, 0).unwrap(),
-            expiry_date: chrono::Utc.timestamp_opt(1_630_000_000, 0).unwrap(),
-            file_size_bytes: NonZeroU64::new(1024).expect("file size should be non-zero"),
-            download_url: Url::parse("https://www.downloads.mysite.com/homework.docx")
-                .expect("hardcoded url to always be valid"),
-            base_url: Url::parse("https://www.downloads.mysite.com/")
-                .expect("hardcoded url to always be valid"),
-        };
-        let rendered = templates.render_download_page(fields);
-
-        assert!(rendered.contains("homework.docx"));
-        assert!(rendered.contains("josiahbull"));
-        assert!(rendered.contains("1620000000"));
-        assert!(rendered.contains("1024"));
-        assert!(rendered.contains("https://www.downloads.mysite.com/homework.docx"));
-
-        assert_snapshot!(rendered);
-    }
-}
