@@ -92,8 +92,6 @@ indexmap = { workspace = true }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 regex = { workspace = true }
-libc = { workspace = true }
-rstest = { workspace = true }
 itertools = { workspace = true }
 
 [build-dependencies]
