@@ -137,6 +137,7 @@ impl IntoResponse for ServerError {
 mod tests {
     use super::*;
 
+    /// Checks that internal server errors omit sensitive details from HTTP responses.
     #[tokio::test]
     async fn internal_errors_do_not_expose_details() {
         let response = ServerError::TokioIoError(std::io::Error::other("private storage path"))

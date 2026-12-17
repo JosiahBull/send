@@ -11,12 +11,30 @@ use url::Url;
 
 use crate::{ServerError, ServerResult};
 
+/// Read a required, non-empty setting.
+fn required<'a>(env: &'a HashMap<String, String>, name: &'static str) -> ServerResult<&'a str> {
+    env.get(name)
+        .filter(|value| !value.is_empty())
+        .map(String::as_str)
+        .ok_or(ServerError::MissingEnvVar(name))
+}
+
+/// Parse a setting and report errors with its name and value.
+fn setting<T, E: std::fmt::Display>(
+    env: &HashMap<String, String>,
+    name: &'static str,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> ServerResult<T> {
+    let value = required(env, name)?;
+    parse(value)
+        .map_err(|error| ServerError::InvalidEnvVar(name, value.to_owned(), error.to_string()))
+}
+
 /// The main configuration struct for the server.
 #[derive(Debug)]
 pub struct Config {
     /// Configuration for the server module.
     pub server: ServerConfig,
-    // pub tracing: TracingConfig,
     /// Configuration for the database module.
     pub database: DatabaseConfig,
     /// Configuration for the uploads module.
@@ -44,7 +62,6 @@ impl Config {
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
         Ok(Self {
             server: ServerConfig::from_env(env)?,
-            // tracing: TracingConfig::from_env(env)?,
             database: DatabaseConfig::from_env(env)?,
             upload: UploadConfig::from_env(env)?,
             auth: AuthConfig::from_env(env)?,
@@ -88,69 +105,15 @@ impl ServerConfig {
     /// # assert_eq!(server_config.domain, url::Url::parse("http://localhost").unwrap());
     /// ```
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
-        let host = env
-            .get("SERVER__HOST")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ServerError::MissingEnvVar("SERVER__HOST"))?
-            .parse::<Ipv4Addr>()
-            .map_err(|e| {
-                ServerError::InvalidEnvVar(
-                    "SERVER__HOST",
-                    env.get("SERVER__HOST")
-                        .expect("already checked to be present")
-                        .clone(),
-                    e.to_string(),
-                )
-            })?;
-
-        let port = env
-            .get("SERVER__PORT")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ServerError::MissingEnvVar("SERVER__PORT"))?
-            .parse::<u16>()
-            .map_err(|e| {
-                ServerError::InvalidEnvVar(
-                    "SERVER__PORT",
-                    env.get("SERVER__PORT")
-                        .expect("already checked to be present")
-                        .clone(),
-                    e.to_string(),
-                )
-            })?;
-
-        let domain = env
-            .get("SERVER__DOMAIN")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ServerError::MissingEnvVar("SERVER__DOMAIN"))?
-            .parse::<Url>()
-            .map_err(|e| {
-                ServerError::InvalidEnvVar(
-                    "SERVER__DOMAIN",
-                    env.get("SERVER__DOMAIN")
-                        .expect("already checked to be present")
-                        .clone(),
-                    e.to_string(),
-                )
-            })?;
-
-        if domain.scheme().is_empty() {
-            return Err(ServerError::InvalidEnvVar(
-                "SERVER__DOMAIN",
-                env.get("SERVER__DOMAIN")
-                    .expect("already checked to be present")
-                    .clone(),
-                "Invalid URL scheme".to_string(),
-            ));
-        }
-        if domain.cannot_be_a_base() {
-            return Err(ServerError::InvalidEnvVar(
-                "SERVER__DOMAIN",
-                env.get("SERVER__DOMAIN")
-                    .expect("already checked to be present")
-                    .clone(),
-                "Invalid URL".to_string(),
-            ));
-        }
+        let host = setting(env, "SERVER__HOST", str::parse)?;
+        let port = setting(env, "SERVER__PORT", str::parse)?;
+        let domain = setting(env, "SERVER__DOMAIN", |value| {
+            let domain = Url::parse(value).map_err(|error| error.to_string())?;
+            if domain.cannot_be_a_base() {
+                return Err("Invalid URL".into());
+            }
+            Ok::<_, String>(domain)
+        })?;
 
         Ok(Self { host, port, domain })
     }
@@ -183,11 +146,7 @@ impl DatabaseConfig {
     /// # assert_eq!(database_config.url, "postgres://user:password@localhost/dbname");
     /// ```
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
-        let url = env
-            .get("DATABASE__URL")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ServerError::MissingEnvVar("DATABASE__URL"))?
-            .clone();
+        let url = required(env, "DATABASE__URL")?.to_owned();
 
         Ok(Self { url })
     }
@@ -253,46 +212,12 @@ impl UploadConfig {
     /// # assert_eq!(upload_config.max_file_time_to_live, std::time::Duration::from_secs(60 * 60));
     /// ```
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
-        let cache_directory = env
-            .get("UPLOAD__CACHE_DIRECTORY")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .ok_or(ServerError::MissingEnvVar("UPLOAD__CACHE_DIRECTORY"))?;
-
-        let max_cache_size_bytes = parse_size(
-            env.get("UPLOAD__MAX_CACHE_SIZE")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__MAX_CACHE_SIZE"))?,
-            "UPLOAD__MAX_CACHE_SIZE",
-        )?;
-
-        let max_file_size_bytes = parse_size(
-            env.get("UPLOAD__MAX_FILE_SIZE")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__MAX_FILE_SIZE"))?,
-            "UPLOAD__MAX_FILE_SIZE",
-        )?;
-
-        let book_keeping_interval = parse_time(
-            env.get("UPLOAD__BOOK_KEEPING_INTERVAL")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__BOOK_KEEPING_INTERVAL"))?,
-            "UPLOAD__BOOK_KEEPING_INTERVAL",
-        )?;
-
-        let min_file_time_to_live = parse_time(
-            env.get("UPLOAD__MIN_FILE_TIME_TO_LIVE")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__MIN_FILE_TIME_TO_LIVE"))?,
-            "UPLOAD__MIN_FILE_TIME_TO_LIVE",
-        )?;
-
-        let max_file_time_to_live = parse_time(
-            env.get("UPLOAD__MAX_FILE_TIME_TO_LIVE")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ServerError::MissingEnvVar("UPLOAD__MAX_FILE_TIME_TO_LIVE"))?,
-            "UPLOAD__MAX_FILE_TIME_TO_LIVE",
-        )?;
+        let cache_directory = PathBuf::from(required(env, "UPLOAD__CACHE_DIRECTORY")?);
+        let max_cache_size_bytes = setting(env, "UPLOAD__MAX_CACHE_SIZE", parse_size)?;
+        let max_file_size_bytes = setting(env, "UPLOAD__MAX_FILE_SIZE", parse_size)?;
+        let book_keeping_interval = setting(env, "UPLOAD__BOOK_KEEPING_INTERVAL", parse_time)?;
+        let min_file_time_to_live = setting(env, "UPLOAD__MIN_FILE_TIME_TO_LIVE", parse_time)?;
+        let max_file_time_to_live = setting(env, "UPLOAD__MAX_FILE_TIME_TO_LIVE", parse_time)?;
 
         Ok(Self {
             cache_directory,
@@ -358,43 +283,12 @@ impl AuthConfig {
     /// println!("Auth keys: {:?}", auth_config.auth_keys);
     /// ```
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
-        let nonce_max_time_to_live = parse_time(
-            env.get("AUTH__NONCE_MAX_TIME_TO_LIVE")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ServerError::MissingEnvVar("AUTH__NONCE_MAX_TIME_TO_LIVE"))?,
-            "AUTH__NONCE_MAX_TIME_TO_LIVE",
-        )?;
-
-        let key_refresh_interval = parse_time(
-            env.get("AUTH__KEY_REFRESH_INTERVAL")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ServerError::MissingEnvVar("AUTH__KEY_REFRESH_INTERVAL"))?,
-            "AUTH__KEY_REFRESH_INTERVAL",
-        )?;
-
-        let max_number_of_keys_per_user = env
-            .get("AUTH__MAX_NUMBER_OF_KEYS_PER_USER")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ServerError::MissingEnvVar("AUTH__MAX_NUMBER_OF_KEYS_PER_USER"))?
-            .parse::<usize>()
-            .map_err(|e| {
-                ServerError::InvalidEnvVar(
-                    "AUTH__MAX_NUMBER_OF_KEYS_PER_USER",
-                    env.get("AUTH__MAX_NUMBER_OF_KEYS_PER_USER")
-                        .expect("already checked to be present")
-                        .clone(),
-                    e.to_string(),
-                )
-            })?;
-
-        let max_time_allowed_since_refresh = parse_time(
-            env.get("AUTH__MAX_TIME_ALLOWED_SINCE_REFRESH")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ServerError::MissingEnvVar("AUTH__MAX_TIME_ALLOWED_SINCE_REFRESH")
-                })?,
-            "AUTH__MAX_TIME_ALLOWED_SINCE_REFRESH",
-        )?;
+        let nonce_max_time_to_live = setting(env, "AUTH__NONCE_MAX_TIME_TO_LIVE", parse_time)?;
+        let key_refresh_interval = setting(env, "AUTH__KEY_REFRESH_INTERVAL", parse_time)?;
+        let max_number_of_keys_per_user =
+            setting(env, "AUTH__MAX_NUMBER_OF_KEYS_PER_USER", str::parse)?;
+        let max_time_allowed_since_refresh =
+            setting(env, "AUTH__MAX_TIME_ALLOWED_SINCE_REFRESH", parse_time)?;
 
         let mut auth_keys = HashMap::new();
         let mut index = 0_usize;
@@ -423,19 +317,13 @@ impl AuthConfig {
             index = index.saturating_add(1);
         }
 
-        // All of the keys should end in .keys and be valid URLs with a scheme and no trailing slash.
-        if auth_keys
+        if let Some(invalid) = auth_keys
             .iter()
-            .any(|(url, _)| !["http", "https"].contains(&url.scheme()))
+            .find(|(url, _)| !matches!(url.scheme(), "http" | "https"))
         {
-            let first_failed_key = auth_keys
-                .iter()
-                .find(|(url, _)| !["http", "https"].contains(&url.scheme()))
-                .expect("already checked to be present");
-
             return Err(ServerError::InvalidEnvVar(
                 "AUTH__AUTH_KEYS__*",
-                format!("{:?}", first_failed_key),
+                format!("{invalid:?}"),
                 "Invalid URL".to_string(),
             ));
         }
@@ -493,37 +381,11 @@ impl RateLimitConfig {
     /// # assert_eq!(rate_limit_config.duration_between_refill, std::time::Duration::from_secs(60 * 60));
     /// ```
     pub fn from_env(env: &HashMap<String, String>) -> ServerResult<Self> {
-        let bucket_size: NonZeroU32 = env
-            .get("RATE_LIMIT__BUCKET_SIZE")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ServerError::MissingEnvVar("RATE_LIMIT__BUCKET_SIZE"))?
-            .parse::<u32>()
-            .map_err(|e| {
-                ServerError::InvalidEnvVar(
-                    "RATE_LIMIT__BUCKET_SIZE",
-                    env.get("RATE_LIMIT__BUCKET_SIZE")
-                        .expect("already checked to be present")
-                        .clone(),
-                    e.to_string(),
-                )
-            })?
-            .try_into()
-            .map_err(|_| {
-                ServerError::InvalidEnvVar(
-                    "RATE_LIMIT__BUCKET_SIZE",
-                    env.get("RATE_LIMIT__BUCKET_SIZE")
-                        .expect("already checked to be present")
-                        .clone(),
-                    "Size must be non-zero".to_string(),
-                )
-            })?;
-
-        let duration_between_refill = parse_time(
-            env.get("RATE_LIMIT__REFILL_INTERVAL")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ServerError::MissingEnvVar("RATE_LIMIT__REFILL_INTERVAL"))?,
-            "RATE_LIMIT__REFILL_INTERVAL",
-        )?;
+        let bucket_size = setting(env, "RATE_LIMIT__BUCKET_SIZE", |value| {
+            let size = value.parse::<u32>().map_err(|error| error.to_string())?;
+            NonZeroU32::new(size).ok_or_else(|| "Size must be non-zero".to_owned())
+        })?;
+        let duration_between_refill = setting(env, "RATE_LIMIT__REFILL_INTERVAL", parse_time)?;
 
         Ok(Self {
             bucket_size,
@@ -541,98 +403,44 @@ impl RateLimitConfig {
 /// - `GB` for gigabytes (1024^3 bytes)
 ///
 /// # Errors
-/// Returns a `ServerError` if the string cannot be parsed or contains an unsupported unit.
-///
-/// # Examples
-/// ```rust
-/// let size = parse_size("10MB").expect("Failed to parse size");
-/// assert_eq!(size, 10 * 1024 * 1024);
-/// ```
-fn parse_size(size_str: &str, variable_name: &'static str) -> ServerResult<NonZeroU64> {
-    let (value, unit) = size_str.trim().split_at(
-        size_str
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .ok_or_else(|| {
-                ServerError::InvalidEnvVar(
-                    variable_name,
-                    size_str.to_string(),
-                    "Invalid size string".to_string(),
-                )
-            })?,
-    );
-    let value: u64 = value.parse::<u64>().map_err(|e| {
-        ServerError::InvalidEnvVar(variable_name, size_str.to_string(), e.to_string())
-    })?;
-    let parsed = match unit.to_uppercase().as_str() {
-        "" | "B" => Ok(value),
-        "K" | "KB" => Ok(value.checked_mul(1024).expect("Size overflow")),
-        "M" | "MB" => Ok(value.checked_mul(1024 * 1024).expect("Size overflow")),
-        "G" | "GB" => Ok(value
-            .checked_mul(1024 * 1024 * 1024)
-            .expect("Size overflow")),
-        got => Err(ServerError::InvalidEnvVar(
-            variable_name,
-            size_str.to_string(),
-            format!("Unsupported unit: {}", got),
-        )),
-    }?;
-
-    NonZeroU64::new(parsed).map_or_else(
-        || {
-            Err(ServerError::InvalidEnvVar(
-                variable_name,
-                size_str.to_string(),
-                "Size must be non-zero".to_string(),
-            ))
-        },
-        Ok,
-    )
-}
-
-/// Parses a time string with units (e.g., `1h`, `30m`, `300s`) into a Duration.
-///
-/// Supported units:
-/// - `s` for seconds
-/// - `m` for minutes (60 seconds)
-/// - `h` for hours (3600 seconds)
-/// - `d` for days (86400 seconds)
-///
-/// # Errors
-/// Returns a `ServerError` if the string cannot be parsed or contains an unsupported unit.
-///
-/// # Examples
-/// ```rust
-/// let time = parse_time("1h").expect("Failed to parse time");
-/// assert_eq!(time, 3600);
-///
-/// let time = parse_time("1H");
-/// assert!(time.is_err());
-/// assert_eq!(time.unwrap_err().to_string(), "Unsupported unit: H");
-/// ```
-fn parse_time(time_str: &str, variable_name: &'static str) -> ServerResult<std::time::Duration> {
-    let invalid = |reason: &str| {
-        ServerError::InvalidEnvVar(variable_name, time_str.to_string(), reason.to_string())
-    };
-    let trimmed = time_str.trim();
-    let (index, unit) = trimmed
-        .char_indices()
-        .next_back()
-        .ok_or_else(|| invalid("Length too short"))?;
-    let (value, _) = trimmed.split_at(index);
+/// Returns a diagnostic for an invalid value, unsupported unit or overflow.
+fn parse_size(size: &str) -> Result<NonZeroU64, String> {
+    let size = size.trim();
+    let index = size
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .ok_or("Invalid size string")?;
+    let (value, unit) = size.split_at(index);
     let value = value
         .parse::<NonZeroU64>()
-        .map_err(|error| invalid(&error.to_string()))?;
+        .map_err(|error| error.to_string())?;
+    let factor = match unit.to_ascii_uppercase().as_str() {
+        "B" => 1,
+        "K" | "KB" => 1024,
+        "M" | "MB" => 1024 * 1024,
+        "G" | "GB" => 1024 * 1024 * 1024,
+        other => return Err(format!("Unsupported unit: {other}")),
+    };
+    value
+        .checked_mul(NonZeroU64::new(factor).expect("unit multiplier is nonzero"))
+        .ok_or_else(|| "Size overflow".to_owned())
+}
+
+/// Parse a positive duration with a case-insensitive `s`, `m`, `h`, or `d` suffix.
+fn parse_time(time: &str) -> Result<std::time::Duration, String> {
+    let time = time.trim();
+    let (index, unit) = time.char_indices().next_back().ok_or("Length too short")?;
+    let (value, _) = time.split_at(index);
+    let value = value
+        .parse::<NonZeroU64>()
+        .map_err(|error| error.to_string())?;
     let factor = match unit.to_ascii_lowercase() {
         's' => 1,
         'm' => 60,
         'h' => 60 * 60,
         'd' => 60 * 60 * 24,
-        other => return Err(invalid(&format!("Unsupported unit: {other}"))),
+        other => return Err(format!("Unsupported unit: {other}")),
     };
-    let seconds = value
-        .get()
-        .checked_mul(factor)
-        .ok_or_else(|| invalid("Time overflow"))?;
+    let seconds = value.get().checked_mul(factor).ok_or("Time overflow")?;
     Ok(std::time::Duration::from_secs(seconds))
 }
 
@@ -648,6 +456,7 @@ mod test_server_config {
         env
     }
 
+    /// Checks that server configuration reads the bind address, port, and public URL from the environment.
     #[test]
     fn test_server_config_from_env() {
         let env = base_valid_env();
@@ -661,6 +470,7 @@ mod test_server_config {
         );
     }
 
+    /// Checks that an invalid bind address produces an error naming SERVER__HOST.
     #[test]
     fn test_invalid_server_host() {
         let mut env = base_valid_env();
@@ -676,6 +486,7 @@ mod test_server_config {
         );
     }
 
+    /// Checks that a nonnumeric bind port produces an error naming SERVER__PORT.
     #[test]
     fn test_invalid_server_port() {
         let mut env = base_valid_env();
@@ -705,6 +516,7 @@ mod test_database_config {
         env
     }
 
+    /// Checks that database configuration preserves the URL provided in the environment.
     #[test]
     fn test_database_config_from_env() {
         let env = base_valid_env();
@@ -742,6 +554,7 @@ mod test_upload_config {
         env
     }
 
+    /// Checks that upload configuration reads the cache path, storage limits, and retention settings.
     #[test]
     fn test_upload_config_from_env() {
         let env = base_valid_env();
@@ -777,6 +590,7 @@ mod test_upload_config {
         );
     }
 
+    /// Checks that cache sizes in gigabytes and kilobytes convert to the expected byte counts.
     #[test]
     fn test_upload_size_units() {
         let mut env = base_valid_env();
@@ -795,6 +609,19 @@ mod test_upload_config {
         );
     }
 
+    /// Checks that a cache size exceeding u64 after unit conversion returns a configuration error.
+    #[test]
+    fn overflowing_upload_size_returns_config_error() {
+        let mut env = base_valid_env();
+        env.insert("UPLOAD__MAX_CACHE_SIZE".into(), format!("{}G", u64::MAX));
+        let error = UploadConfig::from_env(&env).expect_err("the multiplication must overflow");
+        assert!(matches!(
+            error,
+            ServerError::InvalidEnvVar("UPLOAD__MAX_CACHE_SIZE", _, reason) if reason == "Size overflow"
+        ));
+    }
+
+    /// Checks that a fractional cache size is rejected with a configuration error.
     #[test]
     fn test_invalid_upload_size() {
         let mut env = base_valid_env();
@@ -864,6 +691,7 @@ mod test_auth_config {
         env
     }
 
+    /// Checks that auth configuration loads key sources, refresh settings, and nonce lifetime.
     #[test]
     fn test_auth_config_from_env() {
         let env = base_valid_env();
@@ -890,6 +718,7 @@ mod test_auth_config {
         );
     }
 
+    /// Checks that a fractional nonce lifetime is rejected with a configuration error.
     #[test]
     fn test_invalid_auth_nonce_time() {
         let mut env = base_valid_env();
@@ -907,6 +736,7 @@ mod test_auth_config {
         );
     }
 
+    /// Checks that configuration accepts the maximum of 10,000 auth key sources.
     #[test]
     fn test_auth_config_max_number_of_keys() {
         let mut env = base_valid_env();
@@ -924,6 +754,7 @@ mod test_auth_config {
         assert_eq!(config.auth_keys.len(), 10_000);
     }
 
+    /// Checks that configuration rejects more than 10,000 auth key sources.
     #[test]
     #[should_panic = "Too many AUTH__AUTH_KEYS__* entries"]
     fn test_auth_config_too_many_keys() {
@@ -940,6 +771,7 @@ mod test_auth_config {
         AuthConfig::from_env(&env).expect("Should panic due to too many keys");
     }
 
+    /// Checks that a key source URL without a scheme is rejected.
     #[test]
     fn test_that_auth_key_url_should_have_scheme() {
         let mut env = base_valid_env();
@@ -955,6 +787,7 @@ mod test_auth_config {
         );
     }
 
+    /// Checks that a file URL cannot be used as an auth key source.
     #[test]
     fn test_that_auth_key_url_must_not_be_base() {
         let mut env = base_valid_env();
@@ -981,6 +814,7 @@ mod test_rate_limit_config {
         env
     }
 
+    /// Checks that the request bucket size and refill interval load from the environment.
     #[test]
     fn test_rate_limit_config_from_env() {
         let env = base_valid_env();
@@ -999,6 +833,7 @@ mod test_rate_limit_config {
         );
     }
 
+    /// Checks that a nonnumeric rate-limit bucket size returns a configuration error.
     #[test]
     fn test_invalid_rate_limit_bucket_size() {
         let mut env = base_valid_env();
@@ -1014,6 +849,7 @@ mod test_rate_limit_config {
         );
     }
 
+    /// Checks that a malformed rate-limit refill interval returns a configuration error.
     #[test]
     fn test_invalid_rate_limit_duration_between_refill() {
         let mut env = base_valid_env();
@@ -1032,6 +868,7 @@ mod test_rate_limit_config {
         );
     }
 
+    /// Checks that rate-limit refill intervals in minutes and hours are parsed correctly.
     #[test]
     fn test_rate_limit_duration_units() {
         let mut env = base_valid_env();

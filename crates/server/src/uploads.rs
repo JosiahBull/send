@@ -4,17 +4,21 @@
 use std::{
     num::NonZeroU64,
     path::PathBuf,
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
-use async_stream::stream;
 use bon::bon;
 use database::Upload;
 use futures::{Stream, StreamExt};
 use human_friendly_ids::{UploadId, UploadIdDist};
 use rand::distr::Distribution;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::Instrument;
+use tokio::io::AsyncWriteExt;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{ServerError, ServerResult};
 
@@ -38,94 +42,45 @@ pub struct Uploads {
     /// The maximum time an upload is allowed to live for.
     max_time_to_live: std::time::Duration,
 
-    /// A handle to the bookkeeping task.
-    #[allow(
-        dead_code,
-        reason = "This is a handle to the task, it is not used directly."
-    )]
-    bookkeeping_handle: tokio::task::JoinHandle<()>,
-    /// A token to cancel the bookkeeping task.
-    #[allow(
-        dead_code,
-        reason = "This is a token to cancel the task, it is not used directly."
-    )]
-    drop_guard: tokio_util::sync::DropGuard,
+    /// Delay between sweeps of expired files.
+    bookkeeping_interval: Duration,
+    /// Finalizers own their files even if the client disconnects during database publication.
+    finalizers: Mutex<JoinSet<ServerResult<()>>>,
 }
 
-/// Performs bookkeeping tasks, such as cleaning up expired uploads.
-#[tracing::instrument(skip(db_pool))]
-async fn bookkeeping(
-    db_pool: &sqlx::SqlitePool,
-    cache_directory: &PathBuf,
-    size_of_files_on_disk: Arc<AtomicU64>,
-) -> ServerResult<()> {
-    let now = chrono::Utc::now();
-    let expiring_uploads = Upload::select_next_expiring(
-        db_pool, 0,
-        1000, // Clean up at most 1000 uploads at a time, should exceed any normal usage.
-        now,
-    )
-    .await?;
-
-    // Convert into array of futures.
-    let mut futures = Vec::with_capacity(expiring_uploads.len());
-    for upload in expiring_uploads {
-        futures.push(async move {
-            let file_name_on_disk = match upload.file_name_on_disk {
-                Some(file_name_on_disk) => file_name_on_disk,
-                None => return Ok::<_, ServerError>(upload),
-            };
-
-            let file_path = cache_directory.join(file_name_on_disk.to_string());
-
-            if tokio::fs::metadata(&file_path).await.is_ok() {
-                tokio::fs::remove_file(&file_path).await?;
-            }
-
-            Ok(upload)
-        });
-    }
-
-    // Wait for all the futures to complete, into an array of results.
-    let results = futures::future::join_all(futures).await;
-
-    // Check if any of the results are errors.
-    let mut errors = vec![];
-    for result in results {
-        match result {
-            Ok(mut upload) => {
-                upload.file_name_on_disk = None;
-                upload.deleted_at = Some(now);
-                size_of_files_on_disk.fetch_sub(
-                    upload.file_size.into(),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                upload.update(db_pool).await?;
-            }
-            Err(err) => {
-                errors.push(err);
-            }
-        }
-    }
-
-    if !errors.is_empty() {
-        let first_five_errors = errors
-            .iter()
-            .take(5)
-            .map(|err| err.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        tracing::error!(
-            num_errors = errors.len(),
-            errors = first_five_errors,
-            "Failed to cleanup uploads"
-        );
-        // SAFETY: errors is not empty.
-        return Err(errors.remove(0));
-    }
-
-    Ok(())
+/// An in-progress upload's claim on the shared storage budget.
+struct CacheReservation {
+    /// Shared budget usage across active and finished uploads.
+    used: Arc<AtomicU64>,
+    /// Bytes that will be returned to the budget when this reservation drops.
+    bytes: u64,
 }
+
+impl CacheReservation {
+    /// Reserve bytes before writing a chunk.
+    fn grow(&mut self, bytes: u64, limit: u64) -> ServerResult<()> {
+        let total = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or(ServerError::OverflowError)?;
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|next| *next <= limit)
+            })
+            .map_err(|_| ServerError::FileTooBig)?;
+        self.bytes = total;
+        Ok(())
+    }
+}
+
+impl Drop for CacheReservation {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Uploads use this prefix until the complete file is ready to be published.
+const STAGING_PREFIX: &str = ".upload-";
 
 #[bon]
 impl Uploads {
@@ -167,124 +122,126 @@ impl Uploads {
         /// The interval with which to perform bookkeeping tasks.
         bookkeeping_interval: std::time::Duration,
     ) -> ServerResult<Self> {
-        // Read the cache directory and calculate the size of the files in it.
+        tokio::fs::create_dir_all(&cache_directory).await?;
         let mut size_of_files_on_disk = 0_u64;
         let mut entries = tokio::fs::read_dir(&cache_directory).await?;
         while let Some(entry) = entries.next_entry().await? {
-            let metadata = entry.metadata().await?;
-            size_of_files_on_disk = size_of_files_on_disk
-                .checked_add(metadata.len())
-                .ok_or(ServerError::OverflowError)?;
-        }
+            #[expect(
+                clippy::filetype_is_file,
+                reason = "Only regular files belong to the managed cache"
+            )]
+            if !entry.file_type().await?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(STAGING_PREFIX) {
+                tokio::fs::remove_file(entry.path()).await?;
+                continue;
+            }
 
-        let size_of_files_on_disk = Arc::new(AtomicU64::new(size_of_files_on_disk));
-
-        let cancel_token = tokio_util::sync::CancellationToken::new();
-        let drop_guard = cancel_token.clone().drop_guard();
-
-        // On startup we validate all files in the cache and check if they have an entry in the database, cleaning up uploads that do not.
-        let mut entries = tokio::fs::read_dir(&cache_directory).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let file_name = entry.file_name();
-            let file_name = file_name.to_string_lossy();
-            let file_name = file_name.as_ref();
-            let file_name =
-                uuid::Uuid::parse_str(file_name).expect("Failed to parse file name as UUID");
-
-            let upload = Upload::select_by_file_name_on_disk(&db_pool, file_name).await?;
-
-            if upload.is_none() {
-                tracing::warn!(file_name = %file_name, "Found orphaned file in cache directory, removing");
+            let Ok(file_id) = uuid::Uuid::parse_str(&name) else {
+                tracing::warn!(file = %name, "Ignoring unrecognized cache entry");
+                continue;
+            };
+            let upload = Upload::select_by_file_name_on_disk(&db_pool, file_id).await?;
+            if upload
+                .is_some_and(|upload| upload.uploaded_at.is_some() && upload.deleted_at.is_none())
+            {
+                size_of_files_on_disk = size_of_files_on_disk
+                    .checked_add(entry.metadata().await?.len())
+                    .ok_or(ServerError::OverflowError)?;
+            } else {
+                tracing::warn!(file = %file_id, "Removing orphaned upload file");
                 tokio::fs::remove_file(entry.path()).await?;
             }
         }
 
-        let bookkeeping_handle = tokio::spawn({
-            let db_pool = db_pool.clone();
-            let cache_directory = cache_directory.clone();
-            let size_of_files_on_disk = Arc::clone(&size_of_files_on_disk);
-
-            tracing::info!("Starting bookkeeping task");
-
-            async move {
-                loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(bookkeeping_interval) => {
-                            let size_of_files_on_disk = Arc::clone(&size_of_files_on_disk);
-                            async {
-                                if let Err(err) = bookkeeping(&db_pool, &cache_directory, size_of_files_on_disk).await {
-                                    tracing::error!(error = %err, "Failed to perform bookkeeping");
-                                }
-                            }.instrument(tracing::info_span!("bookkeeping")).await;
-                        }
-                        _ = cancel_token.cancelled() => {
-                            break;
-                        }
-                    }
-                }
-
-                tracing::info!("Bookkeeping task stopped");
-            }
-        });
-
         Ok(Self {
             db_pool,
-            size_of_files_on_disk,
+            size_of_files_on_disk: Arc::new(AtomicU64::new(size_of_files_on_disk)),
             cache_directory,
             max_allowed_file_size,
             max_allowed_cache_size,
             min_time_to_live,
             max_time_to_live,
-            bookkeeping_handle,
-            drop_guard,
+            bookkeeping_interval,
+            finalizers: Mutex::new(JoinSet::new()),
         })
     }
 
-    /// Tries to perform a graceful shutdown of the `Uploads` service.
-    #[tracing::instrument(skip(self))]
-    pub async fn gracefully_shutdown(self) -> ServerResult<()> {
-        let Self {
-            db_pool: _,
-            size_of_files_on_disk: _,
-            cache_directory: _,
-            max_allowed_file_size: _,
-            max_allowed_cache_size: _,
-            min_time_to_live: _,
-            max_time_to_live: _,
-            bookkeeping_handle,
-            drop_guard,
-        } = self;
+    /// Allow room for multipart metadata in addition to the configured file size.
+    pub fn request_body_limit(&self) -> usize {
+        usize::try_from(self.max_allowed_file_size.get())
+            .unwrap_or(usize::MAX)
+            .saturating_add(64 * 1024)
+    }
 
-        drop(drop_guard);
-
-        /// The maximum time to wait for the bookkeeping task to finish.
-        const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-        tokio::time::timeout(SHUTDOWN_TIMEOUT, bookkeeping_handle).await??;
-
+    /// Run expiration sweeps until cancelled. An in-progress sweep finishes its work.
+    pub async fn maintain(&self, cancel: CancellationToken) -> ServerResult<()> {
+        while cancel
+            .run_until_cancelled(tokio::time::sleep(self.bookkeeping_interval))
+            .await
+            .is_some()
+        {
+            if let Err(error) = self.bookkeeping().await {
+                tracing::error!(%error, "Failed to clean up expired uploads");
+            }
+        }
         Ok(())
     }
 
-    /// Generates the key that this file will be available at, once uploaded.
-    ///
-    /// Also creates an entry in the database for this upload, to be followed by an 'upload' call later on.
-    #[tracing::instrument(skip(self))]
-    #[builder]
-    pub async fn preflight_upload(
+    /// Remove expired files and release the bytes actually removed from disk.
+    async fn bookkeeping(&self) -> ServerResult<()> {
+        let now = chrono::Utc::now();
+        for mut upload in Upload::select_next_expiring(&self.db_pool, 0, 1000, now).await? {
+            if let Some(file_id) = upload.file_name_on_disk {
+                let path = self.cache_directory.join(file_id.to_string());
+                match tokio::fs::metadata(&path).await {
+                    Ok(metadata) => {
+                        if let Err(error) = tokio::fs::remove_file(&path).await {
+                            tracing::warn!(%file_id, %error, "Failed to delete expired file");
+                            continue;
+                        }
+                        let updated = self.size_of_files_on_disk.try_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |used| Some(used.saturating_sub(metadata.len())),
+                        );
+                        debug_assert!(updated.is_ok(), "Saturating subtraction always succeeds");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        tracing::warn!(%file_id, %error, "Failed to inspect expired file");
+                        continue;
+                    }
+                }
+            }
+            upload.file_name_on_disk = None;
+            upload.deleted_at = Some(now);
+            upload.update(&self.db_pool).await?;
+        }
+        Ok(())
+    }
+
+    /// After HTTP has finished, take ownership of every remaining finalizer for shutdown.
+    pub fn take_finalizers(&self) -> JoinSet<ServerResult<()>> {
+        std::mem::take(
+            &mut *self
+                .finalizers
+                .lock()
+                .expect("Upload finalizer lock poisoned"),
+        )
+    }
+
+    /// Validate metadata and prepare a database record in memory.
+    fn prepare_upload(
         &self,
-
-        /// The username of the user uploading the file.
         uploader_username: String,
-
-        /// The name of the file.
         file_name: String,
-
-        /// The size of the file.
         file_size: NonZeroU64,
-
-        /// How long the file should be stored for.
-        expiry: std::time::Duration,
-    ) -> ServerResult<UploadId> {
+        expiry: Duration,
+    ) -> ServerResult<(UploadId, Upload)> {
         let upload_id = UploadIdDist::<8>.sample(&mut rand::rng());
 
         if file_size > self.max_allowed_file_size {
@@ -302,148 +259,129 @@ impl Uploads {
             });
         }
 
+        let now = chrono::Utc::now();
         let upload = Upload::builder()
             .uploader_username(uploader_username)?
             .upload_key(upload_id.clone())?
             .file_name(file_name)?
             .file_size(file_size)
-            .now(chrono::Utc::now())
+            .now(now)
             .expires_at(
-                chrono::Utc::now()
-                    .checked_add_signed(chrono::Duration::from_std(expiry)?)
+                now.checked_add_signed(chrono::Duration::from_std(expiry)?)
                     .ok_or(ServerError::OverflowError)?,
             )
             .build();
-        upload.insert(&self.db_pool).await?;
-
-        Ok(upload_id)
+        Ok((upload_id, upload))
     }
 
-    /// Uploads a file to the given key.
-    #[tracing::instrument(skip(self, upload_stream), fields(
-        upload_id = %key,
-        size_of_files_on_disk = %self.size_of_files_on_disk.load(std::sync::atomic::Ordering::Relaxed),
-        max_allowed_cache_size = %self.max_allowed_cache_size,
-        upload_size = upload_size,
-    ), err)]
+    /// Stream into a staging file whose contents and reservation are dropped on cancellation.
+    #[tracing::instrument(skip_all, err)]
     pub async fn upload<T>(
-        &self,
-        key: UploadId,
+        self: &Arc<Self>,
+        username: String,
+        file_name: String,
         upload_size: NonZeroU64,
-        upload_stream: T,
-    ) -> ServerResult<()>
+        expiry: Duration,
+        mut upload_stream: T,
+    ) -> ServerResult<UploadId>
     where
         T: Stream<Item = ServerResult<axum::body::Bytes>> + Unpin + Send,
     {
-        // Do some basic checks based on the reported maximum file size.
-        // NOTE: we check the ACTUAL size of the bytes being written to the disk too, in case of malicious clients.
-        if upload_size > self.max_allowed_file_size {
-            return Err(ServerError::FileTooBig);
-        }
-        if self
-            .size_of_files_on_disk
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .saturating_add(upload_size.into())
-            > self.max_allowed_cache_size.into()
-        {
-            return Err(ServerError::FileTooBig);
-        }
+        let (key, upload) = self.prepare_upload(username, file_name, upload_size, expiry)?;
+        let mut reservation = CacheReservation {
+            used: Arc::clone(&self.size_of_files_on_disk),
+            bytes: 0,
+        };
+        let directory = self.cache_directory.clone();
+        let (file, staging_path) = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .prefix(STAGING_PREFIX)
+                .tempfile_in(directory)
+                .map(tempfile::NamedTempFile::into_parts)
+        })
+        .await??;
+        let mut file = tokio::fs::File::from_std(file);
 
-        let mut upload = Upload::select_by_upload_key(&self.db_pool, key)
-            .await?
-            .ok_or(ServerError::NotFound)?;
+        while let Some(chunk) = upload_stream.next().await {
+            let chunk = chunk?;
+            let len = u64::try_from(chunk.len()).map_err(|_| ServerError::OverflowError)?;
+            if reservation.bytes.saturating_add(len) > self.max_allowed_file_size.get() {
+                return Err(ServerError::FileTooBig);
+            }
+            reservation.grow(len, self.max_allowed_cache_size.get())?;
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        drop(file);
+        let length = NonZeroU64::new(reservation.bytes).ok_or(ServerError::BadRequest {
+            reason: "Uploaded file must have at least 1 byte.".to_string(),
+        })?;
 
-        if upload.expires_at < chrono::Utc::now()
-            || upload
-                .created_at
-                .checked_add_signed(chrono::Duration::seconds(60 * 5))
-                .expect("Failed to add 5 minutes to the creation time")
-                < chrono::Utc::now()
-            || upload.file_name_on_disk.is_some()
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         {
-            tracing::warn!(
-                upload_id = %upload.upload_key,
-                expires_at = %upload.expires_at,
-                created_at = %upload.created_at,
-                file_name_on_disk = ?upload.file_name_on_disk,
-                "Upload expired or already uploaded"
-            );
+            let mut finalizers = self
+                .finalizers
+                .lock()
+                .expect("Upload finalizer lock poisoned");
+            while let Some(result) = finalizers.try_join_next() {
+                if let Err(error) = result {
+                    tracing::error!(%error, "Upload finalization task failed");
+                }
+            }
+            let service = Arc::clone(self);
+            finalizers.spawn(async move {
+                // The awaiting handler may disappear after the complete upload has arrived.
+                let result = service
+                    .publish(upload, length, reservation, staging_path)
+                    .await;
+                if let Err(error) = &result {
+                    tracing::warn!(%error, "Could not finalize upload");
+                }
+                let _client_waiting = result_tx.send(result);
+                Ok(())
+            });
+        }
+        result_rx
+            .await
+            .map_err(|_| ServerError::Internal("Upload finalization stopped".into()))??;
+        Ok(key)
+    }
+
+    /// Persist the complete file before making it visible in SQLite.
+    async fn publish(
+        &self,
+        mut upload: Upload,
+        length: NonZeroU64,
+        mut reservation: CacheReservation,
+        staging_path: tempfile::TempPath,
+    ) -> ServerResult<()> {
+        let now = chrono::Utc::now();
+        if upload.expires_at <= now {
             return Err(ServerError::UploadExpired);
         }
+        let file_id = uuid::Uuid::new_v4();
+        let path = self.cache_directory.join(file_id.to_string());
+        staging_path
+            .persist_noclobber(&path)
+            .map_err(|error| error.error)?;
 
-        let file_name = uuid::Uuid::new_v4();
-        upload.file_name_on_disk = Some(file_name);
-        upload.update(&self.db_pool).await?;
-
-        let file_path = self.cache_directory.join(file_name.to_string());
-        let file = tokio::fs::File::create(&file_path).await?;
-
-        /// Handles the stream of bytes being uploaded.
-        async fn handle_stream<T>(
-            mut file: tokio::fs::File,
-            mut upload_stream: T,
-            size_of_files_on_disk: Arc<AtomicU64>,
-            max_allowed_cache_size: NonZeroU64,
-            max_allowed_file_size: NonZeroU64,
-        ) -> ServerResult<u64>
-        where
-            T: Stream<Item = ServerResult<axum::body::Bytes>> + Unpin,
-        {
-            let mut bytes_written_so_far: u64 = 0;
-            while let Some(chunk) = upload_stream.next().await {
-                let chunk = chunk?;
-
-                // Ensure we haven't exceeded max size for an individual file.
-                bytes_written_so_far = bytes_written_so_far
-                    .checked_add(chunk.len() as u64)
-                    .expect("Overflow error");
-                if bytes_written_so_far > max_allowed_file_size.into() {
-                    return Err(ServerError::FileTooBig);
+        // Keep the reservation with the published file. Startup removes it if the process
+        // stops before SQLite finishes recording it.
+        reservation.bytes = 0;
+        upload.file_name_on_disk = Some(file_id);
+        upload.file_size = length;
+        upload.uploaded_at = Some(now);
+        if let Err(error) = upload.insert(&self.db_pool).await {
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {
+                    reservation.bytes = length.get();
                 }
-
-                // Ensure we haven't exceeded the total cache size.
-                let size_of_files_on_disk = size_of_files_on_disk
-                    .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                if size_of_files_on_disk
-                    .checked_add(chunk.len() as u64)
-                    .expect("Overflow error")
-                    > max_allowed_cache_size.into()
-                {
-                    return Err(ServerError::FileTooBig);
+                Err(error) => {
+                    tracing::error!(%file_id, %error, "Failed to remove unpublished file");
                 }
-
-                file.write_all(&chunk).await?;
             }
-
-            Ok(bytes_written_so_far)
+            return Err(error.into());
         }
-
-        match handle_stream(
-            file,
-            upload_stream,
-            Arc::clone(&self.size_of_files_on_disk),
-            self.max_allowed_cache_size,
-            self.max_allowed_file_size,
-        )
-        .await
-        {
-            Ok(len) => {
-                upload.file_size = NonZeroU64::new(len).ok_or(ServerError::BadRequest {
-                    reason: "Uploaded file must have at least 1 byte.".to_string(),
-                })?;
-                upload.uploaded_at = Some(chrono::Utc::now());
-                upload.update(&self.db_pool).await?;
-            }
-            Err(err) => {
-                if let Err(e) = tokio::fs::remove_file(&file_path).await {
-                    tracing::error!("Failed to remove file: {:?}", e);
-                }
-                upload.file_name_on_disk = None;
-                upload.update(&self.db_pool).await?;
-                return Err(err);
-            }
-        }
-
         Ok(())
     }
 
@@ -465,23 +403,19 @@ impl Uploads {
             .await?
             .ok_or(ServerError::NotFound)?;
 
-        if upload.expires_at < chrono::Utc::now() {
+        if upload.expires_at <= chrono::Utc::now()
+            || upload.uploaded_at.is_none()
+            || upload.deleted_at.is_some()
+        {
             return Err(ServerError::NotFound);
         }
 
         Ok(upload)
     }
 
-    /// Downloads the file at the given key.
-    pub async fn download(
-        &self,
-        key: UploadId,
-    ) -> ServerResult<(Upload, impl Stream<Item = ServerResult<Vec<u8>>> + use<>)> {
+    /// Open the file for a currently available upload.
+    pub async fn open_download(&self, key: UploadId) -> ServerResult<(Upload, tokio::fs::File)> {
         let upload = self.info(key).await?;
-
-        if upload.uploaded_at.is_none() {
-            return Err(ServerError::NotFound);
-        }
 
         let file_name_on_disk = match upload.file_name_on_disk {
             Some(file_name_on_disk) => file_name_on_disk,
@@ -490,21 +424,182 @@ impl Uploads {
 
         let file_path = self.cache_directory.join(file_name_on_disk.to_string());
 
-        let file = tokio::fs::File::open(&file_path).await?;
-
-        let stream = stream! {
-            let mut file = file;
-            let mut buffer = [0; 4 * 1024]; // Configurable buffer size
-            #[allow(clippy::indexing_slicing, reason = "file.read should return the number of bytes read")]
-            loop {
-                let bytes_read = file.read(&mut buffer).await?;
-                if bytes_read == 0 {
-                    break;
-                }
-                yield Ok(buffer[..bytes_read].to_vec());
+        let file = tokio::fs::File::open(&file_path).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ServerError::NotFound
+            } else {
+                error.into()
             }
-        };
+        })?;
 
-        Ok((upload, stream))
+        Ok((upload, file))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::stream;
+    use tokio::{io::AsyncReadExt, sync::oneshot};
+
+    use super::*;
+
+    async fn service(pool: sqlx::SqlitePool, cache: &std::path::Path) -> Arc<Uploads> {
+        let limit = NonZeroU64::new(4).expect("nonzero");
+        Arc::new(
+            Uploads::builder()
+                .db_pool(pool)
+                .cache_directory(cache.to_path_buf())
+                .max_allowed_cache_size(limit)
+                .max_allowed_file_size(limit)
+                .min_time_to_live(Duration::from_secs(1))
+                .max_time_to_live(Duration::from_secs(60))
+                .bookkeeping_interval(Duration::from_secs(1))
+                .build()
+                .await
+                .expect("uploads"),
+        )
+    }
+
+    async fn submit(
+        uploads: &Arc<Uploads>,
+        body: impl Stream<Item = ServerResult<axum::body::Bytes>> + Send + Unpin,
+    ) -> ServerResult<UploadId> {
+        uploads
+            .upload(
+                "test".into(),
+                "test.txt".into(),
+                NonZeroU64::new(4).expect("nonzero"),
+                Duration::from_secs(30),
+                body,
+            )
+            .await
+    }
+
+    fn contents() -> axum::body::Bytes {
+        axum::body::Bytes::from_static(b"test")
+    }
+
+    async fn upload_count(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM uploads")
+            .fetch_one(pool)
+            .await
+            .expect("count uploads")
+    }
+
+    /// Checks that cancelling a partial upload removes its staging file and frees quota without publishing a row.
+    #[tokio::test]
+    async fn cancelling_upload_returns_quota_without_publishing() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("database");
+        database::migrate(&pool).await.expect("migrate");
+        let uploads = service(pool.clone(), dir.path()).await;
+        let (started_tx, started_rx) = oneshot::channel();
+        let task = tokio::spawn({
+            let uploads = Arc::clone(&uploads);
+            async move {
+                let input = stream::iter([Ok(contents())])
+                    .chain(stream::once(async {
+                        started_tx.send(()).expect("test waiting");
+                        std::future::pending().await
+                    }))
+                    .boxed();
+                submit(&uploads, input).await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), started_rx)
+            .await
+            .expect("upload started")
+            .expect("chunk stored");
+        assert_eq!(uploads.size_of_files_on_disk.load(Ordering::Relaxed), 4);
+        assert_eq!(upload_count(&pool).await, 0);
+        task.abort();
+        assert!(task.await.expect_err("upload cancelled").is_cancelled());
+        assert_eq!(uploads.size_of_files_on_disk.load(Ordering::Relaxed), 0);
+        assert!(dir.path().read_dir().expect("read cache").next().is_none());
+        assert_eq!(upload_count(&pool).await, 0);
+
+        submit(&uploads, stream::iter([Ok(contents())]))
+            .await
+            .expect("subsequent upload can use the entire budget");
+    }
+
+    /// Checks that a failed database insert removes the completed file and frees quota for a retry.
+    #[tokio::test]
+    async fn failed_insert_removes_the_complete_file_and_releases_quota() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("database");
+        database::migrate(&pool).await.expect("migrate");
+        sqlx::query("CREATE TRIGGER reject_upload BEFORE INSERT ON uploads BEGIN SELECT RAISE(ABORT, 'insert rejected'); END")
+            .execute(&pool).await.expect("install failure");
+        let uploads = service(pool.clone(), dir.path()).await;
+
+        assert!(matches!(
+            submit(&uploads, stream::iter([Ok(contents())])).await,
+            Err(ServerError::DatabaseError(_))
+        ));
+        assert_eq!(upload_count(&pool).await, 0);
+        assert_eq!(uploads.size_of_files_on_disk.load(Ordering::Relaxed), 0);
+        assert!(dir.path().read_dir().expect("read cache").next().is_none());
+
+        sqlx::query("DROP TRIGGER reject_upload")
+            .execute(&pool)
+            .await
+            .expect("remove failure");
+        submit(&uploads, stream::iter([Ok(contents())]))
+            .await
+            .expect("retry after database failure");
+    }
+
+    /// Checks that startup reclaims staging and orphan files while preserving published downloads.
+    #[tokio::test]
+    async fn restarting_preserves_published_files_and_reclaims_interrupted_uploads() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let cache = dir.path().join("cache");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("uploads.sqlite"))
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(options.clone())
+            .await
+            .expect("database");
+        database::migrate(&pool).await.expect("migrate");
+        let uploads = service(pool.clone(), &cache).await;
+        let key = submit(&uploads, stream::iter([Ok(contents())]))
+            .await
+            .expect("publish file");
+        drop(uploads);
+        pool.close().await;
+
+        // Simulate a process stopping during a stream, and after moving a file before INSERT.
+        let staging = cache.join(format!("{STAGING_PREFIX}interrupted"));
+        let orphan = cache.join(uuid::Uuid::new_v4().to_string());
+        tokio::fs::write(&staging, b"partial")
+            .await
+            .expect("create staging file");
+        tokio::fs::write(&orphan, b"complete")
+            .await
+            .expect("create orphaned file");
+
+        let pool = sqlx::SqlitePool::connect_with(options)
+            .await
+            .expect("reopen database");
+        let uploads = service(pool.clone(), &cache).await;
+        assert!(!staging.exists() && !orphan.exists());
+        assert_eq!(upload_count(&pool).await, 1);
+        assert_eq!(uploads.size_of_files_on_disk.load(Ordering::Relaxed), 4);
+        let (_, mut download) = uploads
+            .open_download(key)
+            .await
+            .expect("published file survived restart");
+        let mut bytes = Vec::new();
+        download
+            .read_to_end(&mut bytes)
+            .await
+            .expect("read download");
+        assert_eq!(bytes, b"test");
     }
 }

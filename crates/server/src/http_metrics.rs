@@ -1,12 +1,5 @@
-/// Tower middleware that records HTTP server metrics using OpenTelemetry 0.31.
-///
-/// Replaces `tower-otel-http-metrics` to avoid pinning an older OpenTelemetry version.
-///
-/// Records:
-/// - `http.server.request.duration` (seconds)
-/// - `http.server.request.body.size` (bytes)
-/// - `http.server.response.body.size` (bytes)
-/// - `http.server.active_requests` (gauge)
+//! Collects OpenTelemetry metrics for HTTP requests.
+
 use std::{
     future::Future,
     pin::Pin,

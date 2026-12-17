@@ -30,6 +30,7 @@ mod tests {
 
     use super::*;
 
+    /// Checks that parsing a known valid upload ID preserves its text.
     #[test]
     fn test_decode() {
         let test_string = String::from("wcfytxww4opin4jmjjes4ccfd");
@@ -41,6 +42,7 @@ mod tests {
         );
     }
 
+    /// Checks that generated upload IDs have the requested length and round-trip.
     #[test]
     fn generated_upload_ids_roundtrip() {
         let mut rng = rand::rng();
@@ -52,6 +54,7 @@ mod tests {
         }
     }
 
+    /// Checks that upload IDs with characters outside the alphabet return an invalid-character error.
     #[test]
     fn upload_ids_reject_invalid_characters() {
         assert_eq!(
@@ -60,6 +63,7 @@ mod tests {
         );
     }
 
+    /// Checks that upload IDs with the wrong check bit return an invalid-check-bit error.
     #[test]
     fn upload_ids_reject_incorrect_check_bits() {
         assert_eq!(
@@ -68,6 +72,7 @@ mod tests {
         );
     }
 
+    /// Checks that an upload ID survives a JSON serialization round trip.
     #[cfg(feature = "serde")]
     #[test]
     fn test_serde_roundtrip() {

@@ -5,7 +5,6 @@ members = ["crates/database", "crates/server", "crates/human-friendly-ids"]
 [workspace.dependencies]
 database = { path = "crates/database" }
 human-friendly-ids = { path = "crates/human-friendly-ids" }
-async-stream = "0.3.6"
 axum = "0.8.9"
 axum-extra = "0.12.6"
 axum-tracing-opentelemetry = "0.42.1"
@@ -47,8 +46,6 @@ indexmap = "2.15.0"
 tempfile = "3.27.0"
 vergen = "10.1.0"
 vergen-gitcl = "10.1.0"
-libc = "0.2.191"
-rstest = "0.29.1"
 tower_governor = "0.8.0"
 
 [profile.release]
