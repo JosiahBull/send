@@ -1,6 +1,6 @@
 //! Owns the test server, public-key source, and upload cache for one scenario.
 
-use std::{io::Read, path::Path, time::Duration};
+use std::{path::Path, process::Stdio, time::Duration};
 
 use assert_cmd::cargo_bin;
 use base64::Engine;
@@ -8,6 +8,11 @@ use httpmock::{Mock, MockServer};
 use ssh_key::{
     PrivateKey,
     private::{Ed25519Keypair, KeypairData},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::{Child, Command},
+    task::JoinHandle,
 };
 
 /// One isolated instance of Send and the resources its scenario uses.
@@ -24,14 +29,15 @@ pub struct Rig {
 impl Rig {
     /// Run a scenario with a ready server and verify graceful process shutdown.
     pub async fn run(scenario: impl AsyncFnOnce(&Self)) {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        let rig = tokio::time::timeout(Duration::from_secs(30), async {
             let mut rig = Self::new().await;
             rig.start().await;
             scenario(&rig).await;
-            rig.finish();
+            rig
         })
         .await
         .expect("Send scenario exceeded 30 seconds");
+        rig.finish().await;
     }
 
     pub async fn new() -> Self {
@@ -80,7 +86,7 @@ impl Rig {
         assert!(self.server.is_none(), "Send is already running");
         let mock = Mock::new(self.key_request, &self.keys);
         let prior_requests = mock.calls_async().await;
-        let mut cmd = std::process::Command::new(cargo_bin!("server"));
+        let mut cmd = Command::new(cargo_bin!("server"));
         cmd.env_clear()
             // Rust directives
             .env("RUST_LOG", "DEBUG")
@@ -108,14 +114,19 @@ impl Rig {
             .env("RATE_LIMIT__REFILL_INTERVAL", "5s");
 
         let mut child = cmd
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("start Send");
         let stdout = drain_output(child.stdout.take().expect("captured stdout"));
         let stderr = drain_output(child.stderr.take().expect("captured stderr"));
-        self.server = Some(ServerInstance::new(child, stderr, stdout));
+        self.server = Some(ServerInstance {
+            process: child,
+            stdout,
+            stderr,
+        });
 
         let health_url = format!("{}/api/health", self.base());
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -142,21 +153,21 @@ impl Rig {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
-    pub fn stop(&mut self) {
-        self.server.take().expect("running server").finish();
+    pub async fn stop(&mut self) {
+        self.server.take().expect("running server").finish().await;
     }
 
-    pub fn finish(mut self) {
-        self.stop();
+    pub async fn finish(mut self) {
+        self.stop().await;
     }
 }
 
 /// Drain a pipe to prevent the subprocess blocking, retaining the end for diagnostics.
-fn drain_output(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
+fn drain_output(mut pipe: impl AsyncRead + Unpin + Send + 'static) -> JoinHandle<String> {
+    tokio::spawn(async move {
         let mut output = Vec::new();
         let mut buffer = [0; 1024];
-        while let Ok(len) = pipe.read(&mut buffer) {
+        while let Ok(len) = pipe.read(&mut buffer).await {
             if len == 0 {
                 break;
             }
@@ -170,82 +181,37 @@ fn drain_output(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle
 }
 
 struct ServerInstance {
-    process: Option<std::process::Child>,
-    stderr_drainer: Option<std::thread::JoinHandle<String>>,
-    stdout_drainer: Option<std::thread::JoinHandle<String>>,
-    armed: bool,
+    process: Child,
+    stdout: JoinHandle<String>,
+    stderr: JoinHandle<String>,
 }
 
 impl ServerInstance {
-    const fn new(
-        process: std::process::Child,
-        stderr_drainer: std::thread::JoinHandle<String>,
-        stdout_drainer: std::thread::JoinHandle<String>,
-    ) -> Self {
-        Self {
-            process: Some(process),
-            stderr_drainer: Some(stderr_drainer),
-            stdout_drainer: Some(stdout_drainer),
-            armed: true,
-        }
-    }
-
-    fn finish(mut self) {
-        self.armed = false;
-        drop(self);
-    }
-}
-
-impl Drop for ServerInstance {
-    fn drop(&mut self) {
-        let Self {
-            process,
-            armed,
-            stderr_drainer,
-            stdout_drainer,
-        } = self;
-        let mut process = process.take().expect("To always be Some");
-
-        // SAFETY:
-        // 1. We are sending a signal to a valid process id.
-        // 2. We are sending a signal that the process is expected to handle.
-        #[allow(unsafe_code, reason = "This is a test")]
-        unsafe {
-            libc::kill(process.id() as i32, libc::SIGINT);
-        }
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
-        let output = loop {
-            if let Some(status) = process.try_wait().unwrap() {
-                break status;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _kill_result = process.kill();
-                break process.wait().unwrap();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        };
-        let stdout = stdout_drainer
-            .take()
-            .expect("To always be Some")
-            .join()
-            .unwrap();
-        let stderr = stderr_drainer
-            .take()
-            .expect("To always be Some")
-            .join()
-            .unwrap();
-
-        if !output.success() || *armed || stderr.contains("panic") || stderr.contains("panicked") {
-            let diagnostic = format!(
-                "Server exited with status: {output}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-            if std::thread::panicking() {
-                eprintln!("{diagnostic}");
-            } else {
-                panic!("{diagnostic}");
+    async fn finish(mut self) {
+        if let Some(pid) = self.process.id() {
+            let pid = i32::try_from(pid).expect("valid Send process ID");
+            // SAFETY: Tokio still owns the unreaped child, so its PID cannot be reused.
+            #[allow(unsafe_code, reason = "Send handles SIGINT for graceful shutdown")]
+            unsafe {
+                libc::kill(pid, libc::SIGINT);
             }
         }
+
+        let (status, timed_out) =
+            match tokio::time::timeout(Duration::from_secs(40), self.process.wait()).await {
+                Ok(status) => (status.expect("wait for Send"), false),
+                Err(_) => {
+                    self.process.kill().await.expect("force stop Send");
+                    (self.process.wait().await.expect("wait for Send"), true)
+                }
+            };
+        let stdout = self.stdout.await.expect("collect Send stdout");
+        let stderr = self.stderr.await.expect("collect Send stderr");
+
+        assert!(
+            !timed_out && status.success() && !stderr.contains("panic"),
+            "Send failed graceful shutdown (status: {status}, timed out: {timed_out})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 }
 
