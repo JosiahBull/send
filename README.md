@@ -2,18 +2,6 @@
 
 A file transfer tool for sharing files over the internet.
 
-## One-time use to send a file
-
-```bash
-curl https://raw.githubusercontent.com/JosiahBull/send/main/scripts/upload.sh | bash -s -- --key ~/.ssh/id_ed25519 -f <file>
-```
-
-## Permanent installation
-
-```bash
-curl https://raw.githubusercontent.com/JosiahBull/send/main/scripts/upload.sh | bash -s -- --install
-```
-
 ## Running the binary
 
 ```bash
