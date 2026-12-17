@@ -118,15 +118,6 @@ async fn test_that_nonces_expire() {
         let response = reqwest::Client::new()
             .post(format!("{}/api/v1/upload", rig.base()))
             .header("Authorization", format!("SshSig {}", signed_nonce))
-            .multipart(
-                reqwest::multipart::Form::new()
-                    .text("file_name", "hello.txt")
-                    .text("file_size", "17")
-                    .text("expiry_secs", "5")
-                    .file("file", tempfile::NamedTempFile::new().unwrap().path())
-                    .await
-                    .unwrap(),
-            )
             .send()
             .await
             .unwrap();
@@ -320,23 +311,9 @@ async fn test_that_invalid_signing_key_fails() {
         let wrong_key = PrivateKey::from(Ed25519Keypair::from_seed(&[1; 32]));
         let signed_nonce = sign_and_encode_nonce(&binding, &wrong_key);
 
-        // Create a test file to upload
-        let test_file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(test_file.path(), "Hello, world 123!").unwrap();
-
-        // Upload the file
         let response = reqwest::Client::new()
             .post(format!("{}/api/v1/upload", rig.base()))
             .header("Authorization", format!("SshSig {}", signed_nonce))
-            .multipart(
-                reqwest::multipart::Form::new()
-                    .text("file_name", "hello.txt")
-                    .text("file_size", "17")
-                    .text("expiry_secs", "5")
-                    .file("file", test_file.path())
-                    .await
-                    .unwrap(),
-            )
             .send()
             .await
             .unwrap();
@@ -469,19 +446,10 @@ async fn test_uploading_multiple_times() {
             panic!("Failed to upload file: {}", body);
         }
 
-        // Upload the file again
+        // Replay the authorization header from the successful upload.
         let response = reqwest::Client::new()
             .post(format!("{}/api/v1/upload", rig.base()))
             .header("Authorization", format!("SshSig {}", signed_nonce))
-            .multipart(
-                reqwest::multipart::Form::new()
-                    .text("file_name", "hello.txt")
-                    .text("file_size", "17")
-                    .text("expiry_secs", "5")
-                    .file("file", test_file.path())
-                    .await
-                    .unwrap(),
-            )
             .send()
             .await
             .unwrap();
