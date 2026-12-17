@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/database", "crates/server", "crates/human-friendly-ids"]
+members = ["crates/database", "crates/server", "crates/human-friendly-ids", "crates/send"]
 
 [workspace.dependencies]
 database = { path = "crates/database" }
@@ -53,6 +53,13 @@ lto = true
 codegen-units = 1
 opt-level = 3
 debug = true
+
+[profile.cli]
+inherits = "release"
+opt-level = "z"
+debug = false
+strip = "symbols"
+panic = "abort"
 
 # Define lints for the workspace
 [workspace.lints.rust]
