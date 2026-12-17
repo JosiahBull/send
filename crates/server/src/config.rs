@@ -456,6 +456,7 @@ mod test_server_config {
         env
     }
 
+    /// Checks that server configuration reads the bind address, port, and public URL from the environment.
     #[test]
     fn test_server_config_from_env() {
         let env = base_valid_env();
@@ -469,6 +470,7 @@ mod test_server_config {
         );
     }
 
+    /// Checks that an invalid bind address produces an error naming SERVER__HOST.
     #[test]
     fn test_invalid_server_host() {
         let mut env = base_valid_env();
@@ -484,6 +486,7 @@ mod test_server_config {
         );
     }
 
+    /// Checks that a nonnumeric bind port produces an error naming SERVER__PORT.
     #[test]
     fn test_invalid_server_port() {
         let mut env = base_valid_env();
@@ -513,6 +516,7 @@ mod test_database_config {
         env
     }
 
+    /// Checks that database configuration preserves the URL provided in the environment.
     #[test]
     fn test_database_config_from_env() {
         let env = base_valid_env();
@@ -550,6 +554,7 @@ mod test_upload_config {
         env
     }
 
+    /// Checks that upload configuration reads the cache path, storage limits, and retention settings.
     #[test]
     fn test_upload_config_from_env() {
         let env = base_valid_env();
@@ -585,6 +590,7 @@ mod test_upload_config {
         );
     }
 
+    /// Checks that cache sizes in gigabytes and kilobytes convert to the expected byte counts.
     #[test]
     fn test_upload_size_units() {
         let mut env = base_valid_env();
@@ -603,6 +609,7 @@ mod test_upload_config {
         );
     }
 
+    /// Checks that a cache size exceeding u64 after unit conversion returns a configuration error.
     #[test]
     fn overflowing_upload_size_returns_config_error() {
         let mut env = base_valid_env();
@@ -614,6 +621,7 @@ mod test_upload_config {
         ));
     }
 
+    /// Checks that a fractional cache size is rejected with a configuration error.
     #[test]
     fn test_invalid_upload_size() {
         let mut env = base_valid_env();
@@ -683,6 +691,7 @@ mod test_auth_config {
         env
     }
 
+    /// Checks that auth configuration loads key sources, refresh settings, and nonce lifetime.
     #[test]
     fn test_auth_config_from_env() {
         let env = base_valid_env();
@@ -709,6 +718,7 @@ mod test_auth_config {
         );
     }
 
+    /// Checks that a fractional nonce lifetime is rejected with a configuration error.
     #[test]
     fn test_invalid_auth_nonce_time() {
         let mut env = base_valid_env();
@@ -726,6 +736,7 @@ mod test_auth_config {
         );
     }
 
+    /// Checks that configuration accepts the maximum of 10,000 auth key sources.
     #[test]
     fn test_auth_config_max_number_of_keys() {
         let mut env = base_valid_env();
@@ -743,6 +754,7 @@ mod test_auth_config {
         assert_eq!(config.auth_keys.len(), 10_000);
     }
 
+    /// Checks that configuration rejects more than 10,000 auth key sources.
     #[test]
     #[should_panic = "Too many AUTH__AUTH_KEYS__* entries"]
     fn test_auth_config_too_many_keys() {
@@ -759,6 +771,7 @@ mod test_auth_config {
         AuthConfig::from_env(&env).expect("Should panic due to too many keys");
     }
 
+    /// Checks that a key source URL without a scheme is rejected.
     #[test]
     fn test_that_auth_key_url_should_have_scheme() {
         let mut env = base_valid_env();
@@ -774,6 +787,7 @@ mod test_auth_config {
         );
     }
 
+    /// Checks that a file URL cannot be used as an auth key source.
     #[test]
     fn test_that_auth_key_url_must_not_be_base() {
         let mut env = base_valid_env();
@@ -800,6 +814,7 @@ mod test_rate_limit_config {
         env
     }
 
+    /// Checks that the request bucket size and refill interval load from the environment.
     #[test]
     fn test_rate_limit_config_from_env() {
         let env = base_valid_env();
@@ -818,6 +833,7 @@ mod test_rate_limit_config {
         );
     }
 
+    /// Checks that a nonnumeric rate-limit bucket size returns a configuration error.
     #[test]
     fn test_invalid_rate_limit_bucket_size() {
         let mut env = base_valid_env();
@@ -833,6 +849,7 @@ mod test_rate_limit_config {
         );
     }
 
+    /// Checks that a malformed rate-limit refill interval returns a configuration error.
     #[test]
     fn test_invalid_rate_limit_duration_between_refill() {
         let mut env = base_valid_env();
@@ -851,6 +868,7 @@ mod test_rate_limit_config {
         );
     }
 
+    /// Checks that rate-limit refill intervals in minutes and hours are parsed correctly.
     #[test]
     fn test_rate_limit_duration_units() {
         let mut env = base_valid_env();

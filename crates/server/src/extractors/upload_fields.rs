@@ -153,6 +153,7 @@ mod tests {
             .unwrap()
     }
 
+    /// Checks that the multipart parser returns the value of the requested field.
     #[tokio::test]
     async fn test_parse_field_valid_field() {
         let mut fields = IndexMap::new();
@@ -166,6 +167,7 @@ mod tests {
         assert_eq!(result.unwrap(), "test_file.txt");
     }
 
+    /// Checks that an unexpected multipart field produces a bad-request error naming both fields.
     #[tokio::test]
     async fn test_parse_field_missing_field() {
         let mut fields = IndexMap::new();
@@ -186,6 +188,7 @@ mod tests {
         }
     }
 
+    /// Checks that a nonnumeric multipart file size produces a field-specific bad-request error.
     #[tokio::test]
     async fn test_parse_field_invalid_value() {
         let mut fields = IndexMap::new();
@@ -203,6 +206,7 @@ mod tests {
         }
     }
 
+    /// Checks that valid multipart metadata yields the expected filename, nonzero size, and expiry.
     #[tokio::test]
     async fn test_upload_fields_from_request_valid() {
         let mut fields = IndexMap::new();
@@ -223,6 +227,7 @@ mod tests {
         assert_eq!(upload_fields.expiry, Duration::from_secs(3600));
     }
 
+    /// Checks that a multipart upload missing required metadata returns a bad-request error.
     #[tokio::test]
     async fn test_upload_fields_from_request_missing_fields() {
         let mut fields = IndexMap::new();

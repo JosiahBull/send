@@ -486,6 +486,7 @@ mod tests {
             .expect("count uploads")
     }
 
+    /// Checks that cancelling a partial upload removes its staging file and frees quota without publishing a row.
     #[tokio::test]
     async fn cancelling_upload_returns_quota_without_publishing() {
         let dir = tempfile::tempdir().expect("test directory");
@@ -525,6 +526,7 @@ mod tests {
             .expect("subsequent upload can use the entire budget");
     }
 
+    /// Checks that a failed database insert removes the completed file and frees quota for a retry.
     #[tokio::test]
     async fn failed_insert_removes_the_complete_file_and_releases_quota() {
         let dir = tempfile::tempdir().expect("test directory");
@@ -553,6 +555,7 @@ mod tests {
             .expect("retry after database failure");
     }
 
+    /// Checks that startup reclaims staging and orphan files while preserving published downloads.
     #[tokio::test]
     async fn restarting_preserves_published_files_and_reclaims_interrupted_uploads() {
         let dir = tempfile::tempdir().expect("test directory");

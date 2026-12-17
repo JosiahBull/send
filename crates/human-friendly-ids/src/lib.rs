@@ -31,6 +31,7 @@ mod tests {
     use super::*;
     use crate::alphabet::GEN_ALPHABET;
 
+    /// Checks the maximum upload ID length and round-trips a generated one-megabyte ID.
     #[test]
     fn assert_largest_id_is_fixed() {
         let largest = UploadId::max_length();
@@ -51,6 +52,7 @@ mod tests {
         assert_eq!(id_decoded.to_string(), id_str);
     }
 
+    /// Checks that parsing a known valid upload ID preserves its text.
     #[test]
     fn test_decode() {
         let test_string = String::from("wcfytxww4opin4jmjjes4ccfd");
@@ -62,6 +64,7 @@ mod tests {
         );
     }
 
+    /// Checks that randomly generated upload IDs have the requested length and round-trip.
     #[test]
     fn fuzz_generated_ids() {
         for _ in 0_u64..10_000_u64 {
@@ -77,6 +80,7 @@ mod tests {
         }
     }
 
+    /// Checks that parsing random strings from the ID alphabet never panics.
     #[allow(
         clippy::indexing_slicing,
         unused_must_use,
@@ -96,6 +100,7 @@ mod tests {
         }
     }
 
+    /// Checks that the upload ID parser handles arbitrary random characters without panicking.
     #[allow(unused_must_use, reason = "It's a test, bro.")]
     #[test]
     fn fuzz_random_strings() {
@@ -111,6 +116,7 @@ mod tests {
         }
     }
 
+    /// Checks that an upload ID containing invalid characters returns a check-bit error.
     #[test]
     fn test_invalid_chars_error() {
         let id = "abc123".to_string();
@@ -120,6 +126,7 @@ mod tests {
         assert_eq!(err.to_string(), "Invalid check bit");
     }
 
+    /// Checks that an upload ID with an incorrect check bit is rejected.
     #[test]
     fn test_invalid_check_bit_error() {
         let invalid_id = String::from("abbsyhbbb4tyxnnmrtjx4crom");
@@ -129,6 +136,7 @@ mod tests {
         assert_eq!(err.to_string(), "Invalid check bit");
     }
 
+    /// Checks that an upload ID survives a JSON serialization round trip.
     #[cfg(feature = "serde")]
     #[test]
     fn test_serde_roundtrip() {

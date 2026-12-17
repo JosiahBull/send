@@ -385,6 +385,7 @@ mod tests {
 
     // TODO: test with variable config.
 
+    /// Checks that auth maintenance fetches keys and exits when cancelled.
     #[traced_test]
     #[tokio::test]
     async fn graceful_shutdown() {
@@ -450,6 +451,7 @@ mod tests {
         assert!(logs_contain("Authentication maintenance stopped"));
     }
 
+    /// Checks a large batch of generated authentication nonces for duplicates.
     #[tokio::test]
     async fn test_nonces_are_unique() {
         const NUM_TO_GENERATE: usize = 100_000;
@@ -482,6 +484,7 @@ mod tests {
         );
     }
 
+    /// Checks that verifying a signed nonce against fetched keys identifies the configured user.
     #[traced_test]
     #[tokio::test]
     async fn get_user_exists() {
@@ -554,6 +557,7 @@ mod tests {
         );
     }
 
+    /// Checks that a known SshSig authorization header decodes to the expected nonce and signature.
     #[test]
     fn test_decode_credentials() {
         let header_value = axum::http::HeaderValue::from_static(
@@ -579,6 +583,7 @@ mod tests {
         );
     }
 
+    /// Checks that attempting to encode authenticated upload credentials panics.
     #[tokio::test]
     #[should_panic = "internal error: entered unreachable code: Why are we encoding an AuthenticatedUpload?"]
     async fn test_encode_credentials() {
@@ -600,6 +605,7 @@ mod tests {
         credentials.encode();
     }
 
+    /// Checks that auth key maintenance refuses to start with an empty source list.
     #[test]
     #[should_panic = "No sources to check for keys"]
     fn test_starting_with_empty_sources_panics() {
@@ -613,6 +619,7 @@ mod tests {
             .build();
     }
 
+    /// Checks that auth key maintenance rejects a source URL without a .keys suffix.
     #[test]
     #[should_panic = "Source does not end in .keys: https://github.com/josiahbull"]
     fn test_that_invalid_urls_panic() {

@@ -161,6 +161,7 @@ mod tests {
 
     use super::*;
 
+    /// Checks that a connection stalled on an incomplete HTTP/2 preface is closed after the timeout.
     #[tokio::test]
     async fn incomplete_protocol_preface_is_closed() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -191,6 +192,7 @@ mod tests {
         server.await.expect("server stopped");
     }
 
+    /// Checks that the shutdown drain timeout drops a stuck HTTP/2 handler and unblocks its client.
     #[tokio::test]
     async fn http2_request_tasks_are_dropped_after_drain_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
