@@ -191,24 +191,18 @@ body {
   transform: translateY(0);
 }
 
-/* Call to Action */
-.upload-cta {
-  margin: 20px 0;
-  font-size: 14px;
-}
-
-.upload-cta a, .social-links a {
+/* Social Media Links */
+.social-links a {
   text-decoration: none;
   color: var(--link-color);
   font-weight: bold;
   transition: color 0.3s;
 }
 
-.upload-cta a:hover, .social-links a:hover {
+.social-links a:hover {
   color: var(--link-hover-color);
 }
 
-/* Social Media Links */
 .social-links {
   margin-top: 30px;
   text-align: center;
