@@ -836,3 +836,119 @@ async fn test_that_static_urls_resolve() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn interrupted_upload_leaves_only_the_completed_file_after_restart() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    let mut rig = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut rig = Rig::persistent().await;
+        rig.start().await;
+        let pool = sqlx::SqlitePool::connect(&rig.database_url()).await.unwrap();
+        let count_uploads =
+            || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM uploads").fetch_one(&pool);
+        let client = reqwest::Client::new();
+        let url = rig.base();
+        let port = rig.port();
+        let cache = rig.cache();
+        let signature = || async {
+            let nonce: String = client
+                .get(format!("{url}/api/v1/nonce"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            sign_and_encode_nonce(&nonce, rig.private_key())
+        };
+        let completed = b"the completed transfer";
+        let id: human_friendly_ids::UploadId = client
+            .post(format!("{url}/api/v1/upload"))
+            .header("Authorization", format!("SshSig {}", signature().await))
+            .multipart(
+                reqwest::multipart::Form::new()
+                    .text("file_name", "completed.txt")
+                    .text("file_size", completed.len().to_string())
+                    .text("expiry_secs", "600")
+                    .part("file", reqwest::multipart::Part::bytes(completed.to_vec())),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(count_uploads().await.unwrap(), 1);
+
+        // Send enough of a valid multipart request for the server to start storing it,
+        // but leave the file and multipart body unfinished.
+        let mut interrupted = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let multipart_prefix = "--send-test\r\nContent-Disposition: form-data; name=\"file_name\"\r\n\r\ninterrupted.txt\r\n\
+            --send-test\r\nContent-Disposition: form-data; name=\"file_size\"\r\n\r\n65536\r\n\
+            --send-test\r\nContent-Disposition: form-data; name=\"expiry_secs\"\r\n\r\n600\r\n\
+            --send-test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"interrupted.txt\"\r\n\r\n";
+        let request = format!(
+            "POST /api/v1/upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: SshSig {}\r\n\
+            Content-Type: multipart/form-data; boundary=send-test\r\nContent-Length: 66000\r\n\r\n{multipart_prefix}",
+            signature().await,
+        );
+        interrupted.write_all(request.as_bytes()).await.unwrap();
+        interrupted.write_all(&[b'x'; 32768]).await.unwrap();
+
+        let wait_for_cache_files = async |expected| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let files = std::fs::read_dir(cache)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .filter(|path| {
+                            std::fs::metadata(path).is_ok_and(|meta| expected == 1 || meta.len() > 0)
+                        })
+                        .count();
+                    if files == expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("cache should contain the expected files");
+        };
+        wait_for_cache_files(2).await;
+        assert_eq!(
+            count_uploads().await.unwrap(),
+            1,
+            "partial upload must have no database row"
+        );
+
+        drop(interrupted);
+        wait_for_cache_files(1).await;
+        assert_eq!(std::fs::read_dir(cache).unwrap().count(), 1);
+        assert_eq!(count_uploads().await.unwrap(), 1);
+        pool.close().await;
+        rig.stop().await;
+        rig.start().await;
+        let download = reqwest::get(format!("{url}/{id}/file"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(download.as_ref(), completed);
+        assert_eq!(std::fs::read_dir(rig.cache()).unwrap().count(), 1);
+        rig
+    })
+    .await
+    .expect("upload restart scenario exceeded 30 seconds");
+    rig.stop().await;
+}
