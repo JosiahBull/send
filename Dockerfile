@@ -1,9 +1,7 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.100.1-slim-trixie AS build
+FROM rust:1.100.1-alpine3.24 AS build
 WORKDIR /src
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates cmake pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache build-base ca-certificates cmake pkgconf
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .sqlx .sqlx
 COPY crates crates
@@ -14,9 +12,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo build --locked --release --package server \
     && install -Dm755 target/release/server /out/send-server
 
-FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
+FROM alpine:3.24
+RUN apk add --no-cache ca-certificates \
     && mkdir -p /data/cache && chown -R 10001:10001 /data
 COPY --from=build /out/send-server /usr/local/bin/send-server
 ENV SERVER__HOST=0.0.0.0 \
