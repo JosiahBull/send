@@ -357,27 +357,9 @@ async fn test_that_invalid_signing_key_fails() {
 #[tokio::test]
 async fn test_that_missing_auth_fails() {
     Rig::run(async |rig| {
-        // Get a nonce
-        let _ = reqwest::get(&format!("{}/api/v1/nonce", rig.base()))
-            .await
-            .unwrap();
-
-        // Create a test file to upload
-        let test_file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(test_file.path(), "Hello, world 123!").unwrap();
-
-        // Upload the file
+        // Authentication rejects the request before the server reads a body.
         let response = reqwest::Client::new()
             .post(format!("{}/api/v1/upload", rig.base()))
-            .multipart(
-                reqwest::multipart::Form::new()
-                    .text("file_name", "hello.txt")
-                    .text("file_size", "17")
-                    .text("expiry_secs", "5")
-                    .file("file", test_file.path())
-                    .await
-                    .unwrap(),
-            )
             .send()
             .await
             .unwrap();

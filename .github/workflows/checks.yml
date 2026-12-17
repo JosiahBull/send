@@ -37,10 +37,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Check workflow files
-        uses: docker://rhysd/actionlint:1.7.12
-        with:
-          # GitHub supports queue: max, but actionlint 1.7.12 has not caught up.
-          args: >-
+        # GitHub supports queue: max, but actionlint 1.7.12 has not caught up.
+        run: |
+          docker run --rm --volume "$PWD:/repo:ro" --workdir /repo rhysd/actionlint:1.7.12 \
             -color -ignore 'unexpected key "queue" for "concurrency" section'
       - run: ./scripts/check-versions.sh
       - run: SEND_ENV_FILE=.example.env docker compose --env-file .example.env config --quiet
