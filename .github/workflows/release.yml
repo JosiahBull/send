@@ -8,7 +8,7 @@ name: Release
 # joined into one multi-arch tag:
 #
 #   verify [-> checks, only when main has no result] -> image (amd64), image (arm64)
-#     -> merge -> github-release     (meta runs alongside verify; image needs it too)
+#     -> merge -> github-release     (native binaries build in parallel with the images)
 #
 
 on:
@@ -69,6 +69,14 @@ jobs:
     needs: [verify]
     if: needs.verify.outputs.checks == 'run'
     uses: ./.github/workflows/checks.yml
+
+  binaries:
+    needs: [verify, checks]
+    if: >-
+      !cancelled()
+      && needs.verify.result == 'success'
+      && (needs.checks.result == 'success' || needs.checks.result == 'skipped')
+    uses: ./.github/workflows/binaries.yml
 
   # The image name, tags and OCI labels, computed once: both architectures then carry
   # identical labels, and the merge job tags exactly what the builds were labelled as.
@@ -227,13 +235,16 @@ jobs:
             esac
           done
 
-  # Sequenced after the image push so the release page never advertises a tag whose
-  # image failed to build. Notes are auto-generated from commits since the previous tag.
+  # Publish the release page once both the images and the binary archives are ready.
   github-release:
     name: Create GitHub release
-    needs: [meta, merge]
+    needs: [meta, merge, binaries]
     # Explicit for the same reason as `merge`.
-    if: ${{ !cancelled() && needs.meta.result == 'success' && needs.merge.result == 'success' }}
+    if: >-
+      !cancelled()
+      && needs.meta.result == 'success'
+      && needs.merge.result == 'success'
+      && needs.binaries.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -242,15 +253,31 @@ jobs:
         with:
           fetch-depth: 0 # --generate-notes walks back to the previous release tag
 
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/send-release
+          pattern: send-server-*
+          merge-multiple: true
+
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE: ${{ needs.meta.outputs.image }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          assets=("${RUNNER_TEMP}"/send-release/*)
+          if [[ "${#assets[@]}" -ne 8 ]]; then
+            echo "::error::Expected four archives and four checksums"
+            exit 1
+          fi
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == true ]]; then
+              gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+              gh release edit "$GITHUB_REF_NAME" --draft=false
+            fi
             exit 0
           fi
           gh release create "$GITHUB_REF_NAME" \
+            "${assets[@]}" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
             --verify-tag \

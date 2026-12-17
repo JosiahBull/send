@@ -15,3 +15,5 @@ concurrency:
 jobs:
   checks:
     uses: ./.github/workflows/checks.yml
+  binaries:
+    uses: ./.github/workflows/binaries.yml

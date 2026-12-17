@@ -1,0 +1,55 @@
+name: Build native binaries
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SQLX_OFFLINE: "true"
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build and package server
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --locked --release --package server --bin server --target "$TARGET"
+          mkdir -p package dist
+          install -m 755 "target/$TARGET/release/server" package/send-server
+          cp LICENSE .example.env package/
+          archive="send-server-$TARGET.tar.gz"
+          tar -czf "dist/$archive" -C package send-server LICENSE .example.env
+          cd dist
+          shasum -a 256 "$archive" > "$archive.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: send-server-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true

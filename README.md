@@ -14,6 +14,16 @@ curl https://raw.githubusercontent.com/JosiahBull/send/main/scripts/upload.sh | 
 curl https://raw.githubusercontent.com/JosiahBull/send/main/scripts/upload.sh | bash -s -- --install
 ```
 
+## Installing the server binary
+
+Tagged releases include `send-server` archives for Linux (glibc) and macOS on x86-64 and ARM64. The installer picks the matching archive, verifies its SHA-256 checksum, and installs the executable to `~/.local/bin`. Pass an installation directory as the first argument to override that location.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JosiahBull/send/main/scripts/install-server.sh | bash
+```
+
+Set the environment variables in [`.example.env`](.example.env) before running `send-server`.
+
 ## Running with Docker Compose
 
 ```bash
