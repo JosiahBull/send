@@ -94,6 +94,7 @@ mod tests {
 
     use super::*;
 
+    /// Snapshots the rendered download page to detect changes in its markup and file details.
     #[test]
     fn test_render_download_page() {
         let templates = Templates::new();

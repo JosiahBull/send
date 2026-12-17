@@ -30,7 +30,7 @@ fn sanitise_snapshot(snapshot: String) -> String {
         .to_string()
 }
 
-/// Do a full test of the happy path to do a full upload and download.
+/// Checks that a signed upload can be downloaded and is removed from the cache after expiry.
 #[tokio::test]
 async fn test_successful_download_and_upload() {
     Rig::run(async |rig| {
@@ -117,6 +117,7 @@ async fn test_successful_download_and_upload() {
     .await;
 }
 
+/// Checks that an upload signed with an expired nonce is rejected.
 #[tokio::test]
 async fn test_that_nonces_expire() {
     Rig::run(async |rig| {
@@ -159,6 +160,7 @@ async fn test_that_nonces_expire() {
     .await;
 }
 
+/// Checks that an upload exceeding the per-file size limit is rejected.
 #[tokio::test]
 async fn test_that_large_files_get_rejected() {
     Rig::run(async |rig| {
@@ -232,6 +234,7 @@ async fn test_that_large_files_get_rejected() {
     .await;
 }
 
+/// Checks that multiple valid uploads cannot exceed the total cache quota.
 #[tokio::test]
 async fn test_that_many_files_cannot_exceed_max_size() {
     Rig::run(async |rig| {
@@ -325,6 +328,7 @@ async fn test_that_many_files_cannot_exceed_max_size() {
     .await;
 }
 
+/// Checks that signing with a key absent from the configured key source cannot authorize an upload.
 #[tokio::test]
 async fn test_that_invalid_signing_key_fails() {
     Rig::run(async |rig| {
@@ -372,6 +376,7 @@ async fn test_that_invalid_signing_key_fails() {
     .await;
 }
 
+/// Checks that an upload without an Authorization header is rejected.
 #[tokio::test]
 async fn test_that_missing_auth_fails() {
     Rig::run(async |rig| {
@@ -414,6 +419,7 @@ async fn test_that_missing_auth_fails() {
     .await;
 }
 
+/// Checks that requesting a missing upload returns the expected not-found page.
 #[tokio::test]
 async fn test_downloading_non_existent_file() {
     Rig::run(async |rig| {
@@ -465,6 +471,7 @@ async fn test_downloading_non_existent_file() {
     .await;
 }
 
+/// Checks that an expired upload is removed from disk and its download page returns 404.
 #[tokio::test]
 async fn test_downloading_expired_file() {
     Rig::run(async |rig| {
@@ -529,6 +536,7 @@ async fn test_downloading_expired_file() {
     .await;
 }
 
+/// Checks that replaying a signed nonce after a successful upload returns HTTP 403.
 #[tokio::test]
 async fn test_uploading_multiple_times() {
     Rig::run(async |rig| {
@@ -598,6 +606,7 @@ async fn test_uploading_multiple_times() {
     .await;
 }
 
+/// Checks that repeated requests return the same download page and file contents.
 #[tokio::test]
 async fn test_downloading_multiple_times() {
     Rig::run(async |rig| {
@@ -662,6 +671,7 @@ async fn test_downloading_multiple_times() {
     .await;
 }
 
+/// Checks that an empty upload advertised as one byte is rejected with HTTP 400.
 #[tokio::test]
 async fn test_uploading_file_with_zero_bytes_len() {
     Rig::run(async |rig| {
@@ -709,6 +719,7 @@ async fn test_uploading_file_with_zero_bytes_len() {
     .await;
 }
 
+/// Checks that an upload requesting a lifetime above the configured maximum is rejected.
 #[tokio::test]
 async fn test_setting_expiry_too_high_fails() {
     Rig::run(async |rig| {
@@ -756,6 +767,7 @@ async fn test_setting_expiry_too_high_fails() {
     .await;
 }
 
+/// Checks that nonce requests return HTTP 429 when the bucket is exhausted and recover after refill.
 #[tokio::test]
 async fn test_that_ratelimiting_works() {
     Rig::run(async |rig| {
@@ -815,7 +827,7 @@ async fn test_that_ratelimiting_works() {
     .await;
 }
 
-/// The download page's social icons are served by the application.
+/// Checks that both social icon URLs return the expected SVG content and media type.
 #[tokio::test]
 async fn test_that_static_urls_resolve() {
     Rig::run(async |rig| {
@@ -837,6 +849,7 @@ async fn test_that_static_urls_resolve() {
     .await;
 }
 
+/// Checks that disconnecting removes the partial upload and restarting preserves the completed download.
 #[tokio::test]
 async fn interrupted_upload_leaves_only_the_completed_file_after_restart() {
     use std::time::Duration;

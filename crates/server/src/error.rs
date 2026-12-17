@@ -168,6 +168,7 @@ mod tests {
 
     use super::*;
 
+    /// Snapshots server error responses to detect changes in HTTP status, headers, or body.
     #[tokio::test]
     async fn snapshot_error_codes() {
         let errors = vec![
