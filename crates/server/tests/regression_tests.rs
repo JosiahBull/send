@@ -11,10 +11,7 @@
 mod fixtures;
 
 use fixtures::{Rig, sign_and_encode_nonce};
-use ssh_key::{
-    PrivateKey,
-    private::{Ed25519Keypair, KeypairData},
-};
+use ssh_key::{PrivateKey, private::Ed25519Keypair};
 
 fn sanitise_snapshot(snapshot: String) -> String {
     // Some parts of the html file are non-static because they contain timestamps, or custom URL components.
@@ -337,14 +334,8 @@ async fn test_that_invalid_signing_key_fails() {
             .unwrap();
 
         let binding = response.text().await.unwrap();
-        let signed_nonce = sign_and_encode_nonce(
-            &binding,
-            &PrivateKey::new(
-                KeypairData::Ed25519(Ed25519Keypair::from_seed(&[1; 32])),
-                "a static test key",
-            )
-            .unwrap(),
-        );
+        let wrong_key = PrivateKey::from(Ed25519Keypair::from_seed(&[1; 32]));
+        let signed_nonce = sign_and_encode_nonce(&binding, &wrong_key);
 
         // Create a test file to upload
         let test_file = tempfile::NamedTempFile::new().unwrap();

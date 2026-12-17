@@ -5,10 +5,7 @@ use std::{path::Path, process::Stdio, time::Duration};
 use assert_cmd::cargo_bin;
 use base64::Engine;
 use httpmock::{Mock, MockServer};
-use ssh_key::{
-    PrivateKey,
-    private::{Ed25519Keypair, KeypairData},
-};
+use ssh_key::{PrivateKey, private::Ed25519Keypair};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
@@ -44,11 +41,7 @@ impl Rig {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("find a free port");
         let port = listener.local_addr().expect("listener address").port();
 
-        let private_key = PrivateKey::new(
-            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[2; 32])),
-            "a static test key",
-        )
-        .expect("valid signing key");
+        let private_key = PrivateKey::from(Ed25519Keypair::from_seed(&[2; 32]));
         let keys = MockServer::start_async().await;
         let mock = keys
             .mock_async(|when, then| {
