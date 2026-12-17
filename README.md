@@ -2,17 +2,35 @@
 
 A file transfer tool for sharing files over the internet.
 
-## Running the binary
+## Running with Docker Compose
 
 ```bash
 git clone https://github.com/josiahbull/send
 cd send
 cp .example.env .env
-# nano .env, vi .env, or vim .env
-# and add your configuration
-
-docker compose up -d --env-file .env
+mkdir -p data
 ```
+
+Edit `.env` to set the public URL and authorized SSH key sources. Compose keeps the SQLite database and uploaded files together under `./data`. The container runs as UID and GID 10001. Make sure that account can write to the bind mount. On Linux, for a new deployment, run `sudo chown 10001:10001 data` before starting.
+
+```bash
+docker compose up --build -d
+```
+
+Published images are available at `ghcr.io/josiahbull/send` for Linux amd64 and arm64. The image defaults to port 4000 and stores the database and cache in `/data`. Supply the remaining application settings from `.example.env` and mount persistent storage there. Set `SERVER__DOMAIN` to the externally reachable URL used in download links. Run one server per database and cache directory so a single process owns quota accounting and cleanup.
+
+## Development and releases
+
+```bash
+./scripts/format.sh -- --check
+SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+./scripts/test.sh
+cargo audit
+```
+
+Run `./scripts/docker-build.sh` to build the local `send:local` image. After changing SQL queries, run `./scripts/codegen.sh` with SQLx CLI 0.9 installed to refresh the offline metadata.
+
+CI runs on pull requests and on pushes to `main`. To release, update the version in `crates/server/Cargo.toml` and `Cargo.lock`, then tag the corresponding commit on `main` with `vX.Y.Z`. The release workflow uses that commit's successful CI result, or runs the same checks if no result is available. It verifies the combined `X.Y.Z` image before creating the GitHub release. Only the highest stable version tagged on `main` can advance `latest`, and only the highest patch in each minor series can advance `X.Y`.
 
 ## Contribution
 

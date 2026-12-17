@@ -1,14 +1,18 @@
 services:
   server:
     build: .
+    env_file: ${SEND_ENV_FILE:-.env}
     environment:
-      DATABASE_URL: "sqlite:///data/server.sqlite"
-      OTEL_SERVICE_NAME: "server"
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry:4317
+      SERVER__HOST: 0.0.0.0
+      SERVER__PORT: ${SERVER__PORT:-4000}
+      DATABASE__URL: sqlite:///data/server.sqlite
+      UPLOAD__CACHE_DIRECTORY: /data/cache
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT-http://telemetry:4317}
     ports:
-      - "8001:8000"
+      - "${SERVER__PORT:-4000}:${SERVER__PORT:-4000}"
     volumes:
       - ./data:/data
+    stop_grace_period: 40s
 
   telemetry:
     image: grafana/otel-lgtm:0.43.0
