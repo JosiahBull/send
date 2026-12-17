@@ -29,7 +29,7 @@ pub struct Rig {
 impl Rig {
     /// Run a scenario with a ready server and verify graceful process shutdown.
     pub async fn run(scenario: impl AsyncFnOnce(&Self)) {
-        let rig = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut rig = tokio::time::timeout(Duration::from_secs(30), async {
             let mut rig = Self::new().await;
             rig.start().await;
             scenario(&rig).await;
@@ -37,7 +37,7 @@ impl Rig {
         })
         .await
         .expect("Send scenario exceeded 30 seconds");
-        rig.finish().await;
+        rig.stop().await;
     }
 
     pub async fn new() -> Self {
@@ -156,10 +156,6 @@ impl Rig {
     pub async fn stop(&mut self) {
         self.server.take().expect("running server").finish().await;
     }
-
-    pub async fn finish(mut self) {
-        self.stop().await;
-    }
 }
 
 /// Drain a pipe to prevent the subprocess blocking, retaining the end for diagnostics.
@@ -188,29 +184,28 @@ struct ServerInstance {
 
 impl ServerInstance {
     async fn finish(mut self) {
-        if let Some(pid) = self.process.id() {
-            let pid = i32::try_from(pid).expect("valid Send process ID");
-            // SAFETY: Tokio still owns the unreaped child, so its PID cannot be reused.
-            #[allow(unsafe_code, reason = "Send handles SIGINT for graceful shutdown")]
-            unsafe {
-                libc::kill(pid, libc::SIGINT);
-            }
-        }
+        let pid = self.process.id().expect("unreaped Send process");
+        // Send may already have exited. Check its exit status below.
+        let _signal_status = Command::new("kill")
+            .args(["-s", "INT", &pid.to_string()])
+            .status()
+            .await
+            .expect("run kill to interrupt Send");
 
-        let (status, timed_out) =
-            match tokio::time::timeout(Duration::from_secs(40), self.process.wait()).await {
-                Ok(status) => (status.expect("wait for Send"), false),
-                Err(_) => {
-                    self.process.kill().await.expect("force stop Send");
-                    (self.process.wait().await.expect("wait for Send"), true)
-                }
-            };
+        let exit = tokio::time::timeout(Duration::from_secs(40), self.process.wait()).await;
+        if exit.is_err() {
+            self.process.kill().await.expect("force stop Send");
+        }
         let stdout = self.stdout.await.expect("collect Send stdout");
         let stderr = self.stderr.await.expect("collect Send stderr");
 
+        let status = exit.unwrap_or_else(|_| {
+            panic!("Send shutdown timed out\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        });
+        let status = status.expect("wait for Send");
         assert!(
-            !timed_out && status.success() && !stderr.contains("panic"),
-            "Send failed graceful shutdown (status: {status}, timed out: {timed_out})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            status.success() && !stderr.contains("panic"),
+            "Send failed graceful shutdown (status: {status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }

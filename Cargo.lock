@@ -3318,7 +3318,6 @@ dependencies = [
  "indexmap",
  "insta",
  "itertools 0.16.0",
- "libc",
  "mutants",
  "opentelemetry",
  "opentelemetry-appender-tracing",
