@@ -22,13 +22,13 @@ Published images are available at `ghcr.io/josiahbull/send` for Linux amd64 and 
 ## Development and releases
 
 ```bash
-cargo fmt --all -- --check
+./scripts/format.sh -- --check
 SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-SQLX_OFFLINE=true cargo test --locked --workspace --all-features
+./scripts/test.sh
 cargo audit
 ```
 
-After changing SQL queries, run `just codegen` with SQLx CLI 0.9 installed to refresh the offline metadata.
+Run `./scripts/docker-build.sh` to build the local `send:local` image. After changing SQL queries, run `./scripts/codegen.sh` with SQLx CLI 0.9 installed to refresh the offline metadata.
 
 CI runs on pull requests and on pushes to `main`. To release, update the version in `crates/server/Cargo.toml` and `Cargo.lock`, then tag the corresponding commit on `main` with `vX.Y.Z`. The release workflow uses that commit's successful CI result, or runs the same checks if no result is available. It verifies the combined `X.Y.Z` image before creating the GitHub release. Only the highest stable version tagged on `main` can advance `latest`, and only the highest patch in each minor series can advance `X.Y`.
 
