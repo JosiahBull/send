@@ -143,8 +143,8 @@ fn run() -> Result<()> {
             .output()?;
         let response = output_text(response)?;
         let nonce = json_token(&response)?;
-        let challenge = STANDARD.decode(nonce)?;
-        if challenge.len() != 32 {
+        let mut challenge = [0; 32];
+        if STANDARD.decode_slice(nonce, &mut challenge) != Ok(challenge.len()) {
             return Err("the server returned an invalid challenge".into());
         }
         let mut signature = None;

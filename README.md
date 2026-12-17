@@ -4,7 +4,14 @@ A file transfer tool for sharing files over the internet.
 
 ## Sending a file
 
-Install the CLI with `cargo install --locked --profile cli --path crates/send`. It uses `curl` and OpenSSH's `ssh` and `ssh-keygen` from your PATH.
+Build the CLI with Rustup and the pinned nightly toolchain.
+
+```bash
+rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-src
+./scripts/build-cli.sh
+```
+
+The CLI uses `curl` and OpenSSH's `ssh` and `ssh-keygen` from your PATH.
 
 Add an entry to your SSH config using your Send server's HTTPS hostname and a key the server is configured to trust.
 
@@ -15,7 +22,7 @@ Host send
 ```
 
 ```bash
-send ./file.txt
+./target/cli/send ./file.txt
 ```
 
 The CLI prints the download page URL. It tries configured identities in order with a fresh challenge for each, and can use keys already loaded in your SSH agent. Load encrypted keys with `ssh-add` before uploading. Set `SEND_URL` for a custom endpoint or port, `SEND_SSH_CONFIG` for an alternate SSH config, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
