@@ -44,6 +44,8 @@ pub enum ServerError {
     OverflowError,
     #[error("Upload expired")]
     UploadExpired,
+    #[error("Upload offset does not match the committed offset")]
+    UploadOffsetConflict,
 
     // Wrapped errors
     #[error(transparent)]
@@ -95,6 +97,7 @@ impl ServerError {
             Self::FileTooBig => axum::http::StatusCode::PAYLOAD_TOO_LARGE,
             Self::InvalidFileName => axum::http::StatusCode::BAD_REQUEST,
             Self::OverflowError => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Self::UploadOffsetConflict => axum::http::StatusCode::CONFLICT,
             Self::UploadExpired => axum::http::StatusCode::BAD_REQUEST,
             Self::ChonoOutOfRange(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::SqlxError(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,

@@ -847,3 +847,88 @@ async fn resumes_downloads_with_byte_ranges() {
     })
     .await;
 }
+
+/// Verifies that a partial PATCH is discarded, acknowledged bytes survive restart,
+/// and an unacknowledged disk suffix is overwritten before the file is published.
+#[tokio::test]
+async fn resumes_an_interrupted_upload_after_restart() {
+    use reqwest::StatusCode;
+    use std::{io::Write as _, time::Duration};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut rig = Rig::persistent().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        rig.start().await;
+        let base = rig.base();
+        let endpoint = format!("{base}/api/v1/uploads/resumable");
+        let client = reqwest::Client::new();
+        let nonce: String = client.get(format!("{base}/api/v1/nonce")).send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        let signature = sign_and_encode_nonce(&nonce, rig.private_key());
+        let create = client.post(&endpoint)
+            .header("Authorization", format!("SshSig {signature}"))
+            .json(&serde_json::json!({"file_name": "resumed.txt", "file_size": 11, "expiry_secs": 600}))
+            .send().await.unwrap();
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let session: serde_json::Value = create.json().await.unwrap();
+        assert_eq!(session["offset"], 0);
+        let token = session["token"].as_str().unwrap();
+        let chunk = |offset: u64, body: &'static str| {
+            client.patch(&endpoint).bearer_auth(token).header("Upload-Offset", offset).body(body)
+        };
+        let status = || client.get(&endpoint).bearer_auth(token);
+        let first: serde_json::Value = chunk(0, "hello ").send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(first, serde_json::json!({"offset": 6, "upload_id": null}));
+
+        let port = rig.port();
+        let mut interrupted = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        interrupted.write_all(format!(
+            "PATCH /api/v1/uploads/resumable HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer {token}\r\nUpload-Offset: 6\r\nContent-Length: 5\r\n\r\nwo"
+        ).as_bytes()).await.unwrap();
+        interrupted.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        interrupted.read_to_end(&mut response).await.unwrap();
+        drop(interrupted);
+
+        let current: serde_json::Value = status().send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(current, first);
+        let missing = client.get(&endpoint).send().await.unwrap();
+        assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+
+        rig.stop().await;
+        // Model a crash after writing a suffix but before recording its offset in SQLite.
+        let staged = std::fs::read_dir(rig.cache()).unwrap().next().unwrap().unwrap().path();
+        std::fs::OpenOptions::new().append(true).open(staged).unwrap().write_all(b"BAD").unwrap();
+        rig.start().await;
+
+        let current: serde_json::Value = status().send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(current, first);
+        assert_eq!(chunk(0, "hello ").send().await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(chunk(6, "too big").send().await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let finished: serde_json::Value = chunk(6, "world").send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(finished["offset"], 11);
+        let id = finished["upload_id"].as_str().unwrap();
+        let file = client.get(format!("{base}/{id}/file")).send().await.unwrap()
+            .error_for_status().unwrap();
+        let etag = file.headers()[reqwest::header::ETAG].to_str().unwrap().trim_matches('"');
+        assert_ne!(etag, token);
+        assert_eq!(
+            client.get(&endpoint).bearer_auth(etag).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+        );
+        assert_eq!(file.bytes().await.unwrap().as_ref(), b"hello world");
+
+        rig.stop().await;
+        rig.start().await;
+        let current: serde_json::Value = status().send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(current, finished);
+    }).await.expect("resumable upload restart scenario exceeded 30 seconds");
+    rig.stop().await;
+}
