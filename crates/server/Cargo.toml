@@ -1,12 +1,13 @@
 [package]
 name = "server"
-version = "0.1.0"
-edition = "2024"
-publish = false
-authors = ["Josiah Bull <josiah.bull7@gmail.com>"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "A server to handle secure transmission of files over the web."
 license = "MIT or GPLv2"
-repository = "https://github.com/josiahbull/send"
 
 [dependencies]
 database.workspace = true

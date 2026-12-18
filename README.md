@@ -55,7 +55,7 @@ cargo audit
 
 Run `./scripts/docker-build.sh` to build the local `send:local` image. After changing SQL queries, run `./scripts/codegen.sh` with SQLx CLI 0.9 installed to refresh the offline metadata.
 
-CI runs on pull requests and on pushes to `main`. To release, update the version in `crates/server/Cargo.toml` and `Cargo.lock`, then tag the corresponding commit on `main` with `vX.Y.Z`. The release workflow uses that commit's successful CI result, or runs the same checks if no result is available. It verifies the combined `X.Y.Z` image before creating the GitHub release. Only the highest stable version tagged on `main` can advance `latest`, and only the highest patch in each minor series can advance `X.Y`.
+CI runs on pull requests and on pushes to `main`. To release, update the version under `[workspace.package]` in the root `Cargo.toml` and run `cargo update --workspace` to refresh `Cargo.lock`. Tag the corresponding commit on `main` with `vX.Y.Z`. The release workflow uses that commit's successful CI result, or runs the same checks if no result is available. It verifies the combined `X.Y.Z` image before creating the GitHub release. Only the highest stable version tagged on `main` can advance `latest`, and only the highest patch in each minor series can advance `X.Y`.
 
 ## Contribution
 
