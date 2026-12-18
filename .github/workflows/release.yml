@@ -2,7 +2,7 @@ name: Release
 
 # Cut a release when a version tag is pushed:
 #   git tag v0.1.0 && git push origin v0.1.0
-# The tag must name a commit on main, match the version in crates/server/Cargo.toml, and pass CI.
+# The tag must name a commit on main, match the workspace version in Cargo.toml, and pass CI.
 #
 # The image is built one architecture per job, each on a runner of that architecture, then
 # joined into one multi-arch tag:
