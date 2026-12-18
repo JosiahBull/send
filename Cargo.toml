@@ -2,6 +2,14 @@
 resolver = "2"
 members = ["crates/database", "crates/server", "crates/human-friendly-ids"]
 
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+authors = ["Josiah Bull <josiah.bull7@gmail.com>"]
+repository = "https://github.com/josiahbull/send"
+publish = false
+
 [workspace.dependencies]
 database = { path = "crates/database" }
 human-friendly-ids = { path = "crates/human-friendly-ids" }

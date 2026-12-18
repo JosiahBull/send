@@ -1,7 +1,10 @@
 [package]
 name = "human-friendly-ids"
-version = "0.0.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 rand = { workspace = true }

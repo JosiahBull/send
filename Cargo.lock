@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "human-friendly-ids"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rand 0.10.5",
  "serde",
