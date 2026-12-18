@@ -25,8 +25,71 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features
+      - name: Test the distributed Linux CLI
+        run: |
+          rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-src
+          ./scripts/build-cli.sh x86_64-unknown-linux-musl
+          cargo build --locked -p server
+          python3 scripts/test-cli.py target/x86_64-unknown-linux-musl/cli/send --server target/debug/server
       - uses: taiki-e/install-action@cargo-audit
       - run: cargo audit
+
+  cli-windows-build:
+    name: Build Windows CLI (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-win7-windows-gnu
+            compiler: gcc-mingw-w64-x86-64
+          - target: i686-win7-windows-gnu
+            compiler: gcc-mingw-w64-i686
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the Windows executable
+        env:
+          TARGET: ${{ matrix.target }}
+          COMPILER: ${{ matrix.compiler }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends "$COMPILER"
+          rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-src
+          ./scripts/build-cli.sh "$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: send-${{ matrix.target }}
+          path: target/${{ matrix.target }}/cli/send.exe
+          if-no-files-found: error
+
+  cli-windows-smoke:
+    name: Test Windows CLI (${{ matrix.target }})
+    needs: cli-windows-build
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-win7-windows-gnu, i686-win7-windows-gnu]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: send-${{ matrix.target }}
+          path: target/windows
+      - name: Test the distributed Windows CLI
+        shell: pwsh
+        run: |
+          Set-Service ssh-agent -StartupType Manual
+          Start-Service ssh-agent
+          $env:Path = "$env:WINDIR\System32\OpenSSH;$env:Path"
+          ./target/windows/send.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/test-cli.py target/windows/send.exe --protocol-fixture
 
   configuration:
     name: Workflow and container checks

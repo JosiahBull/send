@@ -2,6 +2,41 @@
 
 A file transfer tool for sharing files over the internet.
 
+## Sending a file
+
+Build the CLI with Rustup and the pinned nightly toolchain.
+
+```bash
+rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-src
+./scripts/build-cli.sh
+```
+
+The CLI uses `curl` 7.55 or later and OpenSSH's `ssh` and `ssh-keygen -Y sign` from your PATH. SSH signing is available in OpenSSH 8.1 and later. Some older system packages need newer standalone builds of these tools.
+
+| Platform | Build targets |
+| --- | --- |
+| Linux | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` |
+| macOS | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
+| Windows 7, 8, 10, and 11 | `x86_64-win7-windows-gnu`, `i686-win7-windows-gnu` |
+
+The Linux executable links musl statically for use on Debian, Ubuntu, NixOS, Rocky Linux, Fedora, CentOS, and Linux-based TrueNAS. The macOS build works with the same CLI on both supported macOS versions. On Windows, install versions of [curl](https://curl.se/windows/) and [Win32 OpenSSH](https://github.com/PowerShell/Win32-OpenSSH/wiki/Install-Win32-OpenSSH) that support your Windows version. Add both to PATH and start the OpenSSH Authentication Agent service before using agent-backed keys.
+
+Pass a target to build explicitly, for example `./scripts/build-cli.sh x86_64-win7-windows-gnu`. Windows cross-builds require the corresponding MinGW-w64 compiler. The output is `target/<target>/cli/send` (`send.exe` on Windows).
+
+Add an entry to your SSH config using your Send server's HTTPS hostname and a key the server is configured to trust.
+
+```sshconfig
+Host send
+    HostName send.example.com
+    IdentityFile ~/.ssh/id_ed25519
+```
+
+```bash
+send ./file.txt
+```
+
+The CLI prints the download page URL. It tries configured identities in order with a fresh challenge for each, and can use keys already loaded in your SSH agent. Load encrypted keys with `ssh-add` before uploading. Set `SEND_URL` for a custom endpoint or port, `SEND_SSH_CONFIG` for an alternate SSH config, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
+
 ## Running with Docker Compose
 
 ```bash
@@ -27,6 +62,8 @@ SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets --all-features
 ./scripts/test.sh
 cargo audit
 ```
+
+CI exercises the distributed Linux and Windows CLI binaries. To run the CLI smoke test against a local Send server build, use `python3 scripts/test-cli.py <path-to-send> --server target/debug/server`.
 
 Run `./scripts/docker-build.sh` to build the local `send:local` image. After changing SQL queries, run `./scripts/codegen.sh` with SQLx CLI 0.9 installed to refresh the offline metadata.
 
