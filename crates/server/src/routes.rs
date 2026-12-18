@@ -1,6 +1,6 @@
 //! Routing, middleware, and HTTP handlers.
 
-use std::{ops::Range, sync::Arc};
+use std::{num::NonZeroU64, ops::Range, sync::Arc, time::Duration};
 
 use crate::template::DownloadPageFields;
 use crate::{
@@ -10,11 +10,11 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{self, FromRequestParts, State},
     http::{HeaderMap, Method, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{any, get, post},
+    routing::{any, get, patch, post},
 };
 use axum_extra::{TypedHeader, headers};
 use axum_tracing_opentelemetry::middleware::{OtelAxumLayer, OtelInResponseLayer};
@@ -105,6 +105,94 @@ async fn upload(
         .await?;
 
     Ok(Json(key))
+}
+
+/// Maximum buffered size of one resumable upload chunk.
+const RESUMABLE_CHUNK_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Metadata for a new resumable upload.
+#[derive(serde::Deserialize)]
+struct ResumeRequest {
+    /// Filename used in the download.
+    file_name: String,
+    /// Total number of bytes that must be committed.
+    file_size: NonZeroU64,
+    /// Lifetime in seconds, measured from session creation.
+    expiry_secs: u64,
+}
+
+/// Authenticate once with SSH and issue a private bearer credential for this session.
+async fn create_resumable(
+    State(state): State<AppState>,
+    UploadUser(username): UploadUser,
+    Json(request): Json<ResumeRequest>,
+) -> ServerResult<impl IntoResponse> {
+    let token = uploads::resumable::create_resumable(
+        &state.uploads,
+        username,
+        request.file_name,
+        request.file_size,
+        Duration::from_secs(request.expiry_secs),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        [(CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "token": token,
+            "offset": 0,
+            "chunk_limit": RESUMABLE_CHUNK_LIMIT,
+        })),
+    ))
+}
+
+/// An authenticated session and its last committed state.
+struct ResumeSession(uuid::Uuid, uploads::resumable::ResumeStatus);
+
+impl FromRequestParts<AppState> for ResumeSession {
+    type Rejection = ServerError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let TypedHeader(headers::Authorization(token)) = TypedHeader::<
+            headers::Authorization<headers::authorization::Bearer>,
+        >::from_request_parts(parts, state)
+        .await
+        .map_err(|_| ServerError::Unauthorized)?;
+        let token = token
+            .token()
+            .parse()
+            .map_err(|_| ServerError::Unauthorized)?;
+        let status = uploads::resumable::resumable_status(&state.uploads, token).await?;
+        Ok(Self(token, status))
+    }
+}
+
+/// Return the committed offset or the link key if the final response was lost.
+fn resumable_status(
+    ResumeSession(_, status): ResumeSession,
+) -> impl Future<Output = impl IntoResponse> {
+    std::future::ready(([(CACHE_CONTROL, "no-store")], Json(status)))
+}
+
+/// Receive one complete, bounded chunk before writing to the durable upload file.
+async fn append_resumable(
+    State(state): State<AppState>,
+    ResumeSession(token, _): ResumeSession,
+    headers: HeaderMap,
+    chunk: Bytes,
+) -> ServerResult<impl IntoResponse> {
+    let offset = headers
+        .get("upload-offset")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ServerError::BadRequest {
+            reason: "Missing or invalid Upload-Offset".into(),
+        })?
+        .parse::<u64>()?;
+    let status = uploads::resumable::append_resumable(&state.uploads, token, offset, chunk).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(status)))
 }
 
 /// Resolve a single byte range to half-open offsets. An empty range is unsatisfiable.
@@ -350,10 +438,23 @@ pub fn router(
     let app = Router::new()
         .nest("/api", {
             Router::new().nest("/v1", {
-                Router::new().route("/nonce", get(get_nonce)).route(
-                    "/upload",
-                    post(upload).layer(extract::DefaultBodyLimit::max(body_limit)),
-                )
+                Router::new()
+                    .route("/nonce", get(get_nonce))
+                    .route(
+                        "/upload",
+                        post(upload).layer(extract::DefaultBodyLimit::max(body_limit)),
+                    )
+                    .route(
+                        "/uploads/resumable",
+                        get(resumable_status)
+                            .merge(
+                                post(create_resumable).layer(extract::DefaultBodyLimit::max(4096)),
+                            )
+                            .merge(
+                                patch(append_resumable)
+                                    .layer(extract::DefaultBodyLimit::max(RESUMABLE_CHUNK_LIMIT)),
+                            ),
+                    )
             })
         })
         // Download Routes

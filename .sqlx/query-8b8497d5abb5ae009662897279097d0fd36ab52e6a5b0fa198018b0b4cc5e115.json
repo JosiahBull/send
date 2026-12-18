@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT SUM(file_size) AS size FROM uploads\n         WHERE resumable_offset IS NOT NULL AND uploaded_at IS NULL AND deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "size",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "8b8497d5abb5ae009662897279097d0fd36ab52e6a5b0fa198018b0b4cc5e115"
+}

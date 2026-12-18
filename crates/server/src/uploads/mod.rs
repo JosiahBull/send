@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ServerError, ServerResult};
 
+pub mod resumable;
+
 /// An abstraction for managing the lifetime of file uploads.
 #[derive(Debug)]
 pub struct Uploads {
@@ -46,6 +48,8 @@ pub struct Uploads {
     bookkeeping_interval: Duration,
     /// Finalizers own their files even if the client disconnects during database publication.
     finalizers: Mutex<JoinSet<ServerResult<()>>>,
+    /// Serializes committed resumable writes and expiry for this cache.
+    resumable_writes: tokio::sync::Mutex<()>,
 }
 
 /// An in-progress upload's claim on the shared storage budget.
@@ -123,7 +127,7 @@ impl Uploads {
         bookkeeping_interval: std::time::Duration,
     ) -> ServerResult<Self> {
         tokio::fs::create_dir_all(&cache_directory).await?;
-        let mut size_of_files_on_disk = 0_u64;
+        let mut size_of_files_on_disk = resumable::reserved_bytes(&db_pool).await?;
         let mut entries = tokio::fs::read_dir(&cache_directory).await?;
         while let Some(entry) = entries.next_entry().await? {
             #[expect(
@@ -145,6 +149,16 @@ impl Uploads {
                 continue;
             };
             let upload = Upload::select_by_file_name_on_disk(&db_pool, file_id).await?;
+            if let Some(pending) = upload
+                .as_ref()
+                .filter(|upload| upload.uploaded_at.is_none() && upload.deleted_at.is_none())
+                && resumable::committed_offset(&db_pool, pending.id)
+                    .await?
+                    .is_some()
+            {
+                // The declared size of this pending transfer was already counted above.
+                continue;
+            }
             if upload
                 .is_some_and(|upload| upload.uploaded_at.is_some() && upload.deleted_at.is_none())
             {
@@ -167,6 +181,7 @@ impl Uploads {
             max_time_to_live,
             bookkeeping_interval,
             finalizers: Mutex::new(JoinSet::new()),
+            resumable_writes: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -191,10 +206,16 @@ impl Uploads {
         Ok(())
     }
 
-    /// Remove expired files and release the bytes actually removed from disk.
+    /// Remove expired files and release their cache usage or pending reservation.
     async fn bookkeeping(&self) -> ServerResult<()> {
+        let _resumable_writes = self.resumable_writes.lock().await;
         let now = chrono::Utc::now();
         for mut upload in Upload::select_next_expiring(&self.db_pool, 0, 1000, now).await? {
+            let pending = upload.uploaded_at.is_none()
+                && resumable::committed_offset(&self.db_pool, upload.id)
+                    .await?
+                    .is_some();
+            let mut released = 0;
             if let Some(file_id) = upload.file_name_on_disk {
                 let path = self.cache_directory.join(file_id.to_string());
                 match tokio::fs::metadata(&path).await {
@@ -203,12 +224,7 @@ impl Uploads {
                             tracing::warn!(%file_id, %error, "Failed to delete expired file");
                             continue;
                         }
-                        let updated = self.size_of_files_on_disk.try_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |used| Some(used.saturating_sub(metadata.len())),
-                        );
-                        debug_assert!(updated.is_ok(), "Saturating subtraction always succeeds");
+                        released = metadata.len();
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
@@ -217,9 +233,23 @@ impl Uploads {
                     }
                 }
             }
+            if pending {
+                released = upload.file_size.get();
+            }
             upload.file_name_on_disk = None;
             upload.deleted_at = Some(now);
-            upload.update(&self.db_pool).await?;
+            let updated = upload.update(&self.db_pool).await;
+            // Pending reservations are computed from SQLite on restart. Keep the
+            // reservation if clearing the pending row failed so it can be retried.
+            if !pending || updated.is_ok() {
+                let released = self.size_of_files_on_disk.try_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |used| Some(used.saturating_sub(released)),
+                );
+                debug_assert!(released.is_ok(), "Saturating subtraction always succeeds");
+            }
+            updated?;
         }
         Ok(())
     }
@@ -317,6 +347,25 @@ impl Uploads {
             reason: "Uploaded file must have at least 1 byte.".to_string(),
         })?;
 
+        let service = Arc::clone(self);
+        self.finish(async move {
+            let result = service
+                .publish(upload, length, reservation, staging_path)
+                .await;
+            if let Err(error) = &result {
+                tracing::warn!(%error, "Could not finalize upload");
+            }
+            result
+        })
+        .await?;
+        Ok(key)
+    }
+
+    /// Keep filesystem and database changes running after the request is cancelled.
+    async fn finish<T: Send + 'static>(
+        &self,
+        operation: impl Future<Output = ServerResult<T>> + Send + 'static,
+    ) -> ServerResult<T> {
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         {
             let mut finalizers = self
@@ -328,23 +377,15 @@ impl Uploads {
                     tracing::error!(%error, "Upload finalization task failed");
                 }
             }
-            let service = Arc::clone(self);
             finalizers.spawn(async move {
-                // The awaiting handler may disappear after the complete upload has arrived.
-                let result = service
-                    .publish(upload, length, reservation, staging_path)
-                    .await;
-                if let Err(error) = &result {
-                    tracing::warn!(%error, "Could not finalize upload");
-                }
+                let result = operation.await;
                 let _client_waiting = result_tx.send(result);
                 Ok(())
             });
         }
         result_rx
             .await
-            .map_err(|_| ServerError::Internal("Upload finalization stopped".into()))??;
-        Ok(key)
+            .map_err(|_| ServerError::Internal("Upload finalization stopped".into()))?
     }
 
     /// Persist the complete file before making it visible in SQLite.
@@ -458,6 +499,60 @@ mod tests {
                 .await
                 .expect("uploads"),
         )
+    }
+
+    /// Keeps unwritten session quota across restart and releases it on expiry.
+    #[tokio::test]
+    async fn restores_and_releases_unwritten_resumable_reservations() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("SQLite");
+        database::migrate(&pool).await.expect("migrate");
+        let cache = tempfile::tempdir().expect("cache");
+        let limit = NonZeroU64::new(4).expect("nonzero");
+        let first = service(pool.clone(), cache.path()).await;
+        let token = resumable::create_resumable(
+            &first,
+            "test".into(),
+            "pending.txt".into(),
+            limit,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("reserve the whole cache");
+        assert_eq!(std::fs::read_dir(cache.path()).expect("cache").count(), 0);
+        drop(first);
+
+        let restarted = service(pool, cache.path()).await;
+        assert!(matches!(
+            resumable::create_resumable(
+                &restarted,
+                "test".into(),
+                "new.txt".into(),
+                limit,
+                Duration::from_secs(30)
+            )
+            .await,
+            Err(ServerError::FileTooBig)
+        ));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        restarted
+            .bookkeeping()
+            .await
+            .expect("reclaim expired reservation");
+        assert!(matches!(
+            resumable::resumable_status(&restarted, token).await,
+            Err(ServerError::NotFound)
+        ));
+        resumable::create_resumable(
+            &restarted,
+            "test".into(),
+            "new.txt".into(),
+            limit,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("reuse the expired quota");
     }
 
     async fn submit(
