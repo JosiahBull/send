@@ -1,121 +1,80 @@
-//! Minimal Send client. OpenSSH handles signing and curl handles HTTP and TLS.
+#![no_std]
+#![no_main]
 
-use std::{
-    env,
-    error::Error,
-    fs,
-    io::Write,
-    net::Ipv6Addr,
-    path::{Path, PathBuf},
-    process::{Command, ExitCode, Output, Stdio},
-};
+extern crate alloc;
 
+// Cargo's usual workspace checks use the unwind profile. The CLI build profile
+// uses immediate abort and links only core and alloc.
+#[cfg(panic = "unwind")]
+extern crate std;
+
+use alloc::string::String;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-/// Error returned to the command line.
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+#[cfg_attr(unix, path = "posix.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+#[allow(
+    unsafe_code,
+    reason = "The platform module owns the native runtime and process calls"
+)]
+mod platform;
 
-/// Short CLI help.
+/// Error displayed by the client’s entry point.
+type Result<T> = core::result::Result<T, String>;
+
+/// Usage text shared by help and argument validation.
 const USAGE: &str =
-    "Usage: send <file>\nUses the SSH Host send entry. SEND_URL can override the HTTPS endpoint.";
+    "Usage: send <file>\nUses the SSH Host send entry. SEND_URL can override the HTTPS endpoint.\n";
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("send: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// Resolve credentials and upload, trying another identity only after authentication rejection.
-fn run() -> Result<()> {
-    let mut args = env::args_os().skip(1);
-    let arg = match (args.next(), args.next()) {
-        (Some(arg), None) if arg == "--help" || arg == "-h" => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        (Some(arg), None) => arg,
-        _ => return Err(USAGE.into()),
+/// Resolve SSH identities and upload using the first identity accepted by the server.
+fn run(args: &[&str]) -> Result<()> {
+    let [arg] = args else {
+        return Err(USAGE.into());
     };
-    let path = Path::new(&arg);
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("expected a UTF-8 file name")?;
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return Err("expected a non-empty regular file".into());
+    if matches!(*arg, "-h" | "--help") {
+        return platform::stdout(USAGE.as_bytes());
     }
-    let path = path.canonicalize()?;
-    let path = path.to_str().ok_or("expected a UTF-8 file path")?;
-    let file = format!(
-        "file=@\"{}\"",
-        path.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-    let size = format!("file_size={}", metadata.len());
-    let filename = format!("file_name={name}");
-    let expiry = env::var("SEND_EXPIRY_SECS").map_or(Ok(21_600), |value| value.parse::<u64>())?;
-    if expiry == 0 {
-        return Err("SEND_EXPIRY_SECS must be greater than zero".into());
-    }
-    let expiry = format!("expiry_secs={expiry}");
 
-    let mut ssh = Command::new("ssh");
-    ssh.args(["-G", "-T"]);
-    if let Some(config) = env::var_os("SEND_SSH_CONFIG") {
-        ssh.arg("-F").arg(config);
+    let name = arg
+        .rsplit(platform::PATH_SEPARATORS)
+        .next()
+        .filter(|name| !name.is_empty())
+        .ok_or("expected a file name")?;
+    let (path, size) = platform::file(arg)?;
+    let mut file = String::from("file=@\"");
+    for c in path.chars() {
+        if matches!(c, '\\' | '"') {
+            file.push('\\');
+        }
+        file.push(c);
     }
-    let config = ssh
-        .arg("send")
-        .output()
-        .map_err(|error| format!("run ssh: {error}"))?;
-    let config = output_text(config)?;
-    let hostname = ssh_value(&config, "hostname").ok_or("ssh did not resolve a hostname")?;
-    let base = match env::var("SEND_URL") {
-        Ok(url) => url,
-        Err(_) if hostname == "send" => {
-            return Err("set HostName under Host send in your SSH config, or set SEND_URL".into());
-        }
-        Err(_) if hostname.parse::<Ipv6Addr>().is_ok() => format!("https://[{hostname}]"),
-        Err(_)
-            if hostname
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)) =>
-        {
-            format!("https://{hostname}")
-        }
-        Err(_) => return Err("invalid SSH HostName. Set SEND_URL for a custom endpoint".into()),
+    file.push('"');
+    let size = ["file_size=", itoa::Buffer::new().format(size)].concat();
+    let name = ["file_name=", name].concat();
+    let seconds = platform::env("SEND_EXPIRY_SECS")?
+        .map_or(Ok(21_600), |s| s.parse::<u64>())
+        .map_err(|_| "SEND_EXPIRY_SECS must be a positive integer")?;
+    if seconds == 0 {
+        return Err("SEND_EXPIRY_SECS must be a positive integer".into());
+    }
+    let expiry = ["expiry_secs=", itoa::Buffer::new().format(seconds)].concat();
+
+    let ssh_config = platform::env("SEND_SSH_CONFIG")?;
+    let options = match &ssh_config {
+        Some(file) => &["ssh", "-G", "-T", "-F", file, "send"][..],
+        None => &["ssh", "-G", "-T", "send"][..],
     };
-    let base = base.trim_end_matches('/');
-    let authority = base
-        .strip_prefix("https://")
-        .or_else(|| base.strip_prefix("http://"));
-    if authority.is_none_or(|url| {
-        url.is_empty()
-            || url.starts_with('/')
-            || url.contains(['?', '#', '@'])
-            || url.chars().any(char::is_whitespace)
-    }) {
-        return Err(
-            "SEND_URL must be an HTTP(S) URL without credentials, a query, or a fragment".into(),
-        );
+    let config = platform::run(options, &[], false)?;
+    if config.status != 0 {
+        return Err("ssh could not resolve Host send".into());
     }
+    let config = &config.text;
+    let base = endpoint(config)?;
+    let nonce_url = [base.as_str(), "/api/v1/nonce"].concat();
+    let upload_url = [base.as_str(), "/api/v1/upload"].concat();
+    let home = platform::home()?.unwrap_or_default();
+    configure_agent(config, &home)?;
 
-    let home = env::var("HOME").unwrap_or_default();
-    let agent = ssh_value(&config, "identityagent")
-        .map(|value| {
-            if let Some(name) = value.strip_prefix('$') {
-                Ok(env::var(name).unwrap_or_default())
-            } else if value == "SSH_AUTH_SOCK" {
-                Ok(env::var(value).unwrap_or_default())
-            } else {
-                expand_path(value, &home, &config)
-            }
-        })
-        .transpose()?;
     let mut attempted = false;
     for identity in config
         .lines()
@@ -124,54 +83,50 @@ fn run() -> Result<()> {
         if identity == "none" {
             continue;
         }
-        let identity = PathBuf::from(expand_path(identity, &home, &config)?);
-        let mut public = identity.as_os_str().to_owned();
-        public.push(".pub");
-        let public = PathBuf::from(public);
-        if !identity.is_file() && !public.is_file() {
+        let key = expand_path(identity, &home, config)?;
+        let public = [key.as_str(), ".pub"].concat();
+        if !platform::is_file(&key) && !platform::is_file(&public) {
             continue;
         }
-
-        let response = curl()
-            .args([
-                "--fail",
-                "--max-time",
-                "10",
-                "--url",
-                &format!("{base}/api/v1/nonce"),
-            ])
-            .output()?;
-        let response = output_text(response)?;
-        let nonce = json_token(&response)?;
-        let mut challenge = [0; 32];
-        if STANDARD.decode_slice(nonce, &mut challenge) != Ok(challenge.len()) {
+        let response = curl(&["--fail", "--max-time", "10", "--url", &nonce_url], &[])?;
+        if response.status != 0 {
+            return Err([
+                "could not get a challenge (curl exit ",
+                itoa::Buffer::new().format(response.status),
+                ")",
+            ]
+            .concat());
+        }
+        let nonce = json_token(&response.text)?;
+        let mut bytes = [0; 32];
+        if STANDARD.decode_slice(nonce, &mut bytes) != Ok(bytes.len()) {
             return Err("the server returned an invalid challenge".into());
         }
-        let mut signature = None;
-        for key in [&public, &identity]
-            .into_iter()
-            .filter(|path| path.is_file())
-        {
-            if let Some(signed) = sign(key, agent.as_deref(), &challenge)? {
-                signature = Some(signed);
-                break;
-            }
-        }
+        let signature = match sign(&public, &bytes)? {
+            Some(signature) => Some(signature),
+            None => sign(&key, &bytes)?,
+        };
         let Some(signature) = signature else { continue };
         attempted = true;
-
-        let token = STANDARD.encode(format!(
-            r#"{{"nonce":"{nonce}","signature":"{signature}"}}"#
-        ));
-        let header = format!("Authorization: SshSig {token}\n");
-        let response = with_input(
-            curl().args([
+        let token = STANDARD.encode(
+            [
+                r#"{"nonce":""#,
+                nonce,
+                r#"","signature":""#,
+                &signature,
+                r#""}"#,
+            ]
+            .concat(),
+        );
+        let header = ["Authorization: SshSig ", &token, "\n"].concat();
+        let response = curl(
+            &[
                 "--header",
                 "@-",
                 "--write-out",
                 "\n%{http_code}",
                 "--form-string",
-                &filename,
+                &name,
                 "--form-string",
                 &size,
                 "--form-string",
@@ -179,81 +134,132 @@ fn run() -> Result<()> {
                 "--form",
                 &file,
                 "--url",
-                &format!("{base}/api/v1/upload"),
-            ]),
+                &upload_url,
+            ],
             header.as_bytes(),
         )?;
-        let transport = response.status;
-        let error = String::from_utf8_lossy(&response.stderr);
-        let response = String::from_utf8_lossy(&response.stdout);
-        let (body, status) = response.rsplit_once('\n').unwrap_or((&response, "000"));
-        // Curl can hit a broken pipe while the server is rejecting the Authorization header.
+        let (body, status) = response
+            .text
+            .rsplit_once('\n')
+            .unwrap_or((&response.text, "000"));
         if matches!(status, "401" | "403") {
             continue;
         }
-        if !transport.success() {
-            return Err(format!("upload transport failed ({transport}): {}", error.trim()).into());
+        if response.status != 0 {
+            return Err([
+                "upload transport failed (curl exit ",
+                itoa::Buffer::new().format(response.status),
+                ")",
+            ]
+            .concat());
         }
-        match status {
-            "200" => {
-                let id = json_token(body)?;
-                if !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-                    return Err("the server returned an invalid upload ID".into());
-                }
-                println!("{base}/{id}");
-                return Ok(());
-            }
-            _ => return Err(format!("upload failed (HTTP {status}): {}", body.trim()).into()),
+        if status != "200" {
+            return Err(["upload failed (HTTP ", status, "): ", body.trim()].concat());
         }
+        let id = json_token(body)?;
+        if !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return Err("the server returned an invalid upload ID".into());
+        }
+        return platform::stdout([base.as_str(), "/", id, "\n"].concat().as_bytes());
     }
-    if attempted {
-        Err("the server rejected the configured SSH identities".into())
+    Err(if attempted {
+        "the server rejected the configured SSH identities"
     } else {
-        Err("no usable SSH identity found. Check IdentityFile or load the key with ssh-add".into())
+        "no usable SSH identity found. Check IdentityFile or load the key with ssh-add"
     }
+    .into())
 }
 
-/// Read a value from the output of `ssh -G`, preserving spaces in paths.
-fn ssh_value<'a>(config: &'a str, option: &str) -> Option<&'a str> {
+/// Read a resolved OpenSSH option, preserving spaces in its value.
+fn option<'a>(config: &'a str, name: &str) -> Option<&'a str> {
     config
         .lines()
         .filter_map(|line| line.split_once(' '))
-        .find_map(|(name, value)| (name == option).then_some(value))
+        .find_map(|(option, value)| (option == name).then_some(value))
 }
 
-/// Expand home-relative paths and the common SSH tokens left unexpanded by `ssh -G`.
-fn expand_path(path: &str, home: &str, config: &str) -> Result<String> {
-    let mut resolved = String::new();
-    let mut chars = if let Some(path) = path.strip_prefix("~/") {
-        resolved.push_str(home);
-        resolved.push('/');
-        path.chars()
-    } else {
-        path.chars()
+/// Determine and validate the HTTP endpoint before calling curl.
+fn endpoint(config: &str) -> Result<String> {
+    let host = option(config, "hostname").unwrap_or("send");
+    let base = match platform::env("SEND_URL")? {
+        Some(url) => url,
+        None if host == "send" => {
+            return Err("set HostName under Host send in your SSH config, or set SEND_URL".into());
+        }
+        None if platform::is_ipv6(host) => ["https://[", host, "]"].concat(),
+        None if host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)) =>
+        {
+            ["https://", host].concat()
+        }
+        None => return Err("invalid SSH HostName. Set SEND_URL for a custom endpoint".into()),
     };
+    let url = base.trim_end_matches('/');
+    let authority = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    if authority.is_none_or(|part| {
+        part.is_empty()
+            || part.starts_with('/')
+            || part.contains(['?', '#', '@'])
+            || part.chars().any(char::is_whitespace)
+    }) {
+        return Err(
+            "SEND_URL must be an HTTP(S) URL without credentials, a query, or a fragment".into(),
+        );
+    }
+    Ok(url.into())
+}
+
+/// Expand home-relative paths and the common OpenSSH tokens.
+fn expand_path(path: &str, home: &str, config: &str) -> Result<String> {
+    let mut output = String::new();
+    let mut chars =
+        if let Some(relative) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+            output.push_str(home);
+            output.push('/');
+            relative.chars()
+        } else {
+            path.chars()
+        };
     while let Some(c) = chars.next() {
         if c != '%' {
-            resolved.push(c);
+            output.push(c);
             continue;
         }
-        let value = match chars.next() {
+        output.push_str(match chars.next() {
             Some('%') => "%",
             Some('d') => home,
-            Some('h') => ssh_value(config, "hostname").unwrap_or("send"),
+            Some('h') => option(config, "hostname").unwrap_or("send"),
             Some('n') => "send",
-            Some('p') => ssh_value(config, "port").unwrap_or("22"),
-            Some('r') => ssh_value(config, "user").unwrap_or_default(),
-            _ => return Err(format!("unsupported SSH path token in {path}").into()),
-        };
-        resolved.push_str(value);
+            Some('p') => option(config, "port").unwrap_or("22"),
+            Some('r') => option(config, "user").unwrap_or_default(),
+            _ => return Err(["unsupported SSH path token in ", path].concat()),
+        });
     }
-    Ok(resolved)
+    Ok(output)
 }
 
-/// Use curl's normal TLS verification with redirects and user curl configuration disabled.
-fn curl() -> Command {
-    let mut command = Command::new("curl");
-    command.args([
+/// Apply the optional IdentityAgent override returned by OpenSSH.
+fn configure_agent(config: &str, home: &str) -> Result<()> {
+    let Some(value) = option(config, "identityagent") else {
+        return Ok(());
+    };
+    let value = if let Some(name) = value.strip_prefix('$') {
+        platform::env(name)?.unwrap_or_default()
+    } else if value == "SSH_AUTH_SOCK" {
+        platform::env("SSH_AUTH_SOCK")?.unwrap_or_default()
+    } else {
+        expand_path(value, home, config)?
+    };
+    platform::set_agent(&value)
+}
+
+/// Call curl with user configuration and URL globbing disabled.
+fn curl(args: &[&str], input: &[u8]) -> Result<platform::Output> {
+    let mut command = alloc::vec![
+        "curl",
         "-q",
         "--silent",
         "--show-error",
@@ -262,68 +268,35 @@ fn curl() -> Command {
         "=https,http",
         "--connect-timeout",
         "10",
-    ]);
-    command
+    ];
+    command.extend_from_slice(args);
+    platform::run(&command, input, false)
 }
 
-/// Pass a small secret or challenge over stdin instead of exposing it in the argument list.
-fn with_input(command: &mut Command, input: &[u8]) -> Result<Output> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("run {}: {error}", command.get_program().to_string_lossy()))?;
-    let write = child.stdin.take().expect("piped stdin").write_all(input);
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        write?;
-    }
-    Ok(output)
-}
-
-/// Read successful command output or report the subprocess error.
-fn output_text(output: Output) -> Result<String> {
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .to_owned()
-            .into());
-    }
-    Ok(String::from_utf8(output.stdout)?)
-}
-
-/// Unwrap the JSON string framing. Callers validate the server's base64 nonce and path-safe ID.
+/// Unwrap the server’s JSON string before validating its contents.
 fn json_token(response: &str) -> Result<&str> {
     response
         .trim()
         .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .filter(|value| !value.is_empty())
+        .and_then(|s| s.strip_suffix('"'))
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| "expected a JSON string from Send".into())
 }
 
-/// Sign in Send's SSH signature namespace and flatten the PEM for the upload API.
-fn sign(identity: &Path, agent: Option<&str>, challenge: &[u8]) -> Result<Option<String>> {
-    let mut command = Command::new("ssh-keygen");
-    if let Some(socket) = agent {
-        if socket == "none" || socket.is_empty() {
-            command.env_remove("SSH_AUTH_SOCK");
-        } else {
-            command.env("SSH_AUTH_SOCK", socket);
-        }
-    }
-    let output = with_input(
-        command
-            .args(["-q", "-Y", "sign", "-n", "file", "-f"])
-            .arg(identity),
-        challenge,
-    )?;
-    if !output.status.success() {
+/// Sign the challenge in the server’s SSH signature namespace.
+fn sign(key: &str, nonce: &[u8; 32]) -> Result<Option<String>> {
+    if !platform::is_file(key) {
         return Ok(None);
     }
-    let signature = String::from_utf8(output.stdout)?;
-    let signature = signature.lines().collect::<String>();
+    let output = platform::run(
+        &["ssh-keygen", "-q", "-Y", "sign", "-n", "file", "-f", key],
+        nonce,
+        true,
+    )?;
+    if output.status != 0 {
+        return Ok(None);
+    }
+    let signature = output.text.lines().collect::<String>();
     if !signature
         .bytes()
         .all(|c| c.is_ascii_alphanumeric() || b"+/=- ".contains(&c))
