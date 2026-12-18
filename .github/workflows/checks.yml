@@ -70,6 +70,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
         target: [x86_64-win7-windows-gnu, i686-win7-windows-gnu]
     steps:

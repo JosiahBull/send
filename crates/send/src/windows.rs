@@ -374,21 +374,8 @@ fn executable(command: &str) -> Result<Vec<u16>> {
     let path = env("PATH")?
         .filter(|path| !path.is_empty())
         .ok_or("PATH is empty")?;
-    // WOW64 redirects System32 for the x86 build. Sysnative lets this build
-    // find Microsoft's native OpenSSH and curl if there is no x86 tool in PATH.
     #[cfg(target_pointer_width = "32")]
-    let path = match env("SystemRoot")? {
-        Some(root) => [
-            path.as_str(),
-            ";",
-            &root,
-            "\\Sysnative;",
-            &root,
-            "\\Sysnative\\OpenSSH",
-        ]
-        .concat(),
-        None => path,
-    };
+    let path = native_system_paths(&path)?;
     let path = wide(&path)?;
     let name = wide(command)?;
     let extension = wide(".exe")?;
@@ -421,6 +408,32 @@ fn executable(command: &str) -> Result<Vec<u16>> {
     if count == 0 || count >= capacity {
         return Err(last_error(command));
     }
+    Ok(resolved)
+}
+
+/// Prefer the native System32 equivalent at each position in the x86 PATH.
+#[cfg(target_pointer_width = "32")]
+fn native_system_paths(path: &str) -> Result<String> {
+    let Some(root) = env("SystemRoot")? else {
+        return Ok(path.into());
+    };
+    let system32 = [root.as_str(), "\\System32"].concat();
+    let native = [root.as_str(), "\\Sysnative"].concat();
+    let mut resolved = String::new();
+    for entry in path.split(';').filter(|entry| !entry.is_empty()) {
+        let directory = entry.trim_matches('"');
+        if let Some((prefix, suffix)) = directory.split_at_checked(system32.len())
+            && prefix.eq_ignore_ascii_case(&system32)
+            && (suffix.is_empty() || suffix.starts_with(PATH_SEPARATORS))
+        {
+            resolved.push_str(&native);
+            resolved.push_str(suffix);
+            resolved.push(';');
+        }
+        resolved.push_str(entry);
+        resolved.push(';');
+    }
+    let _separator = resolved.pop();
     Ok(resolved)
 }
 
