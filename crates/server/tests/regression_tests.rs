@@ -860,14 +860,22 @@ async fn resumes_an_interrupted_upload_after_restart() {
     tokio::time::timeout(Duration::from_secs(30), async {
         rig.start().await;
         let base = rig.base();
-        let endpoint = format!("{base}/api/v1/uploads/resumable");
+        let endpoint = format!("{base}/api/v1/upload");
         let client = reqwest::Client::new();
-        let nonce: String = client.get(format!("{base}/api/v1/nonce")).send().await.unwrap()
-            .error_for_status().unwrap().json().await.unwrap();
-        let signature = sign_and_encode_nonce(&nonce, rig.private_key());
+        let signature = async || {
+            let nonce: String = client.get(format!("{base}/api/v1/nonce")).send().await.unwrap()
+                .error_for_status().unwrap().json().await.unwrap();
+            sign_and_encode_nonce(&nonce, rig.private_key())
+        };
+        let oversized_metadata = client.post(&endpoint)
+            .header("Authorization", format!("SshSig {}", signature().await))
+            .json(&serde_json::json!({"file_name": "x".repeat(4096), "file_size": 11, "expiry_secs": 600}))
+            .send().await.unwrap();
+        assert_eq!(oversized_metadata.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let create = client.post(&endpoint)
-            .header("Authorization", format!("SshSig {signature}"))
-            .json(&serde_json::json!({"file_name": "resumed.txt", "file_size": 11, "expiry_secs": 600}))
+            .header("Authorization", format!("SshSig {}", signature().await))
+            .header("Content-Type", "application/json; charset=utf-8")
+            .body(serde_json::json!({"file_name": "resumed.txt", "file_size": 11, "expiry_secs": 600}).to_string())
             .send().await.unwrap();
         assert_eq!(create.status(), StatusCode::CREATED);
         let session: serde_json::Value = create.json().await.unwrap();
@@ -884,7 +892,7 @@ async fn resumes_an_interrupted_upload_after_restart() {
         let port = rig.port();
         let mut interrupted = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         interrupted.write_all(format!(
-            "PATCH /api/v1/uploads/resumable HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+            "PATCH /api/v1/upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
              Authorization: Bearer {token}\r\nUpload-Offset: 6\r\nContent-Length: 5\r\n\r\nwo"
         ).as_bytes()).await.unwrap();
         interrupted.shutdown().await.unwrap();

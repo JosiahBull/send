@@ -11,10 +11,10 @@ use crate::{
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{self, FromRequestParts, State},
+    extract::{self, FromRequest, FromRequestParts, Request, State},
     http::{HeaderMap, Method, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{any, get, patch, post},
+    routing::{any, get, patch},
 };
 use axum_extra::{TypedHeader, headers};
 use axum_tracing_opentelemetry::middleware::{OtelAxumLayer, OtelInResponseLayer};
@@ -82,12 +82,45 @@ impl FromRequestParts<AppState> for UploadUser {
     }
 }
 
-/// Handle a file upload request authenticated via SSH signature.
+/// Start an upload using JSON metadata or stream a one-shot multipart upload.
 #[tracing::instrument(skip_all)]
 #[axum::debug_handler]
 async fn upload(
     State(state): State<AppState>,
     UploadUser(username): UploadUser,
+    mut request: Request,
+) -> Result<Response, Response> {
+    let is_json = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"));
+    if is_json {
+        extract::DefaultBodyLimit::max(4096).apply(&mut request);
+        let Json(metadata) = Json::from_request(request, &state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        return create_resumable(&state, username, metadata)
+            .await
+            .map(IntoResponse::into_response)
+            .map_err(IntoResponse::into_response);
+    }
+
+    extract::DefaultBodyLimit::max(state.uploads.request_body_limit()).apply(&mut request);
+    let fields = extractors::UploadFields::from_request(request, &state)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    upload_multipart(&state, username, fields)
+        .await
+        .map(IntoResponse::into_response)
+        .map_err(IntoResponse::into_response)
+}
+
+/// Stream a one-shot upload through the multipart extractor.
+async fn upload_multipart(
+    state: &AppState,
+    username: String,
     mut upload_fields: extractors::UploadFields,
 ) -> ServerResult<Json<UploadId>> {
     let field = extractors::extract_field(&mut upload_fields.multipart, "file").await?;
@@ -121,11 +154,11 @@ struct ResumeRequest {
     expiry_secs: u64,
 }
 
-/// Authenticate once with SSH and issue a private bearer credential for this session.
+/// Issue a private bearer credential to the authenticated uploader.
 async fn create_resumable(
-    State(state): State<AppState>,
-    UploadUser(username): UploadUser,
-    Json(request): Json<ResumeRequest>,
+    state: &AppState,
+    username: String,
+    request: ResumeRequest,
 ) -> ServerResult<impl IntoResponse> {
     let token = uploads::resumable::create_resumable(
         &state.uploads,
@@ -434,27 +467,16 @@ pub fn router(
             Ok(())
         }
     };
-    let body_limit = app_state.uploads.request_body_limit();
     let app = Router::new()
         .nest("/api", {
             Router::new().nest("/v1", {
-                Router::new()
-                    .route("/nonce", get(get_nonce))
-                    .route(
-                        "/upload",
-                        post(upload).layer(extract::DefaultBodyLimit::max(body_limit)),
-                    )
-                    .route(
-                        "/uploads/resumable",
-                        get(resumable_status)
-                            .merge(
-                                post(create_resumable).layer(extract::DefaultBodyLimit::max(4096)),
-                            )
-                            .merge(
-                                patch(append_resumable)
-                                    .layer(extract::DefaultBodyLimit::max(RESUMABLE_CHUNK_LIMIT)),
-                            ),
-                    )
+                Router::new().route("/nonce", get(get_nonce)).route(
+                    "/upload",
+                    get(resumable_status).post(upload).merge(
+                        patch(append_resumable)
+                            .layer(extract::DefaultBodyLimit::max(RESUMABLE_CHUNK_LIMIT)),
+                    ),
+                )
             })
         })
         // Download Routes
