@@ -2,6 +2,45 @@
 
 A file transfer tool for sharing files over the internet.
 
+## Sending a file
+
+Build the CLI with Rustup and the pinned nightly toolchain.
+
+```bash
+rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-src
+./scripts/build-cli.sh
+```
+
+The CLI uses a running SSH agent to sign upload challenges and streams uploads using the system TLS library. It connects directly to the agent without invoking curl or OpenSSH executables.
+
+| Platform | Build targets |
+| --- | --- |
+| Linux | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` |
+| macOS | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
+| Windows, targeting Windows 7 or later | `x86_64-win7-windows-gnu`, `i686-win7-windows-gnu` |
+
+The Linux executable links your distribution's OpenSSL libraries and glibc. Build against the oldest compatible distribution you plan to deploy on, using its OpenSSL development package and `pkg-config`. macOS uses Security.framework and Windows uses Schannel. On Windows 7 the server must offer TLS 1.2 with a compatible cipher suite.
+
+Pass a target to build explicitly, for example `./scripts/build-cli.sh x86_64-win7-windows-gnu`. Windows cross-builds require the corresponding MinGW-w64 compiler. The output is `target/<target>/cli/send` (`send.exe` on Windows).
+
+Set `SEND_URL` to your HTTPS server URL and load a key the server trusts into your SSH agent.
+
+```bash
+ssh-add ~/.ssh/id_ed25519
+export SEND_URL=https://send.example.com
+send ./file.txt
+```
+
+The CLI connects to the agent at `SSH_AUTH_SOCK`. On Windows it defaults to `\\.\pipe\openssh-ssh-agent` when `SSH_AUTH_SOCK` is unset. It tries the keys listed by the agent with a fresh challenge for each, then prints the download page URL. Set `SEND_CA_FILE` to trust a private CA instead of the system roots, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
+
+If Send reports that the agent has no usable keys, run `ssh-add -l` in the same shell to see which keys are loaded. Use `ssh-add` with the path to a key the server trusts if it is missing.
+
+To sign directly with an unencrypted OpenSSH or PEM private key, pass its absolute path with `--key`. This mode does not require a running agent. Load encrypted keys into the agent instead.
+
+```bash
+send --key /path/to/key.pem ./file.txt
+```
+
 ## Running with Docker Compose
 
 ```bash
@@ -27,6 +66,8 @@ SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets --all-features
 ./scripts/test.sh
 cargo audit
 ```
+
+CI exercises TLS, agent-only signing, and streamed uploads on Linux, macOS, and Windows. The test fixture uses OpenSSL and OpenSSH to generate certificates and verify signatures, and runs the built CLI with an empty PATH. Run it locally with `python3 scripts/test-cli.py <path-to-send> --protocol-fixture --inprocess-tls`, or use `--server target/debug/server` to exercise a local Send server.
 
 Run `./scripts/docker-build.sh` to build the local `send:local` image. After changing SQL queries, run `./scripts/codegen.sh` with SQLx CLI 0.9 installed to refresh the offline metadata.
 

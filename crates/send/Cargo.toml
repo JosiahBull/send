@@ -1,0 +1,29 @@
+[package]
+name = "send"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek = { version = "3.0", default-features = false, features = ["pem"] }
+getrandom = "0.4"
+p256 = { version = "0.14", default-features = false, features = ["pem"] }
+p384 = { version = "0.14", default-features = false, features = ["pem"] }
+p521 = { version = "0.14", default-features = false, features = ["pem"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding"] }
+serde_json.workspace = true
+ssh-encoding = "0.4.2"
+ssh-key = { workspace = true, features = ["crypto"] }
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Keep the Win32 bindings compatible with the Windows 7 build.
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true

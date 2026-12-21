@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/database", "crates/server", "crates/human-friendly-ids"]
+members = ["crates/database", "crates/server", "crates/human-friendly-ids", "crates/send"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,7 +16,7 @@ human-friendly-ids = { path = "crates/human-friendly-ids" }
 axum = "0.8.9"
 axum-extra = "0.12.6"
 axum-tracing-opentelemetry = "0.42.1"
-base64 = "0.23.1"
+base64 = { version = "0.23.1", default-features = false }
 bon = "3.10.3"
 chrono = "0.4.46"
 futures = "0.3.34"
@@ -62,9 +62,16 @@ codegen-units = 1
 opt-level = 3
 debug = true
 
+[profile.cli]
+inherits = "release"
+opt-level = "z"
+debug = false
+strip = "symbols"
+panic = "abort"
+
 # Define lints for the workspace
 [workspace.lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"
