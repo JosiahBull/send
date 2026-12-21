@@ -11,7 +11,7 @@ rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-s
 ./scripts/build-cli.sh
 ```
 
-The CLI reads SSH configuration and signs challenges in process. It streams uploads using the system TLS library and can sign with an unencrypted Ed25519, ECDSA, or RSA private key or a running SSH agent. The CLI has no runtime dependency on curl or the OpenSSH executables.
+The CLI uses a running SSH agent to sign upload challenges and streams uploads using the system TLS library. It connects directly to the agent without invoking curl or OpenSSH executables.
 
 | Platform | Build targets |
 | --- | --- |
@@ -23,19 +23,19 @@ The Linux executable links your distribution's OpenSSL libraries and glibc. Buil
 
 Pass a target to build explicitly, for example `./scripts/build-cli.sh x86_64-win7-windows-gnu`. Windows cross-builds require the corresponding MinGW-w64 compiler. The output is `target/<target>/cli/send` (`send.exe` on Windows).
 
-Add an entry to your SSH config using your Send server's HTTPS hostname and a key the server is configured to trust.
+Add an entry to your SSH config with your Send server's HTTPS hostname, then load a key the server trusts into your SSH agent.
 
 ```sshconfig
 Host send
     HostName send.example.com
-    IdentityFile ~/.ssh/id_ed25519
 ```
 
 ```bash
+ssh-add ~/.ssh/id_ed25519
 send ./file.txt
 ```
 
-The CLI prints the download page URL and tries explicitly configured `IdentityFile` entries in order with a fresh challenge for each. It then tries other keys loaded in the SSH agent, unless `IdentitiesOnly yes` restricts it to the identity files. Agent keys discovered this way can be used without a public key file on disk. The CLI connects through the local agent socket or Windows named pipe and skips SSH config rules that execute commands. Set `SEND_URL` for a custom endpoint, `SEND_SSH_CONFIG` for an alternate SSH config, `SEND_CA_FILE` to trust a private CA instead of the system roots, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
+The CLI tries the keys listed by the agent with a fresh challenge for each, then prints the download page URL. It uses the local agent socket or Windows named pipe. Set `IdentityAgent` under `Host send` to override the agent endpoint. Set `SEND_URL` for a custom endpoint, `SEND_SSH_CONFIG` for an alternate SSH config, `SEND_CA_FILE` to trust a private CA instead of the system roots, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
 
 ## Running with Docker Compose
 
@@ -63,7 +63,7 @@ SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets --all-features
 cargo audit
 ```
 
-CI exercises TLS, SSH-agent fallback, and streamed uploads on Linux, macOS, and Windows. The test fixture uses OpenSSL and OpenSSH to generate certificates and verify signatures, and runs the built CLI with an empty PATH. Run it locally with `python3 scripts/test-cli.py <path-to-send> --protocol-fixture --inprocess-tls`, or use `--server target/debug/server` to exercise a local Send server.
+CI exercises TLS, agent-only signing, and streamed uploads on Linux, macOS, and Windows. The test fixture uses OpenSSL and OpenSSH to generate certificates and verify signatures, and runs the built CLI with an empty PATH. Run it locally with `python3 scripts/test-cli.py <path-to-send> --protocol-fixture --inprocess-tls`, or use `--server target/debug/server` to exercise a local Send server.
 
 Run `./scripts/docker-build.sh` to build the local `send:local` image. After changing SQL queries, run `./scripts/codegen.sh` with SQLx CLI 0.9 installed to refresh the offline metadata.
 

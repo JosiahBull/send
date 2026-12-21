@@ -10,16 +10,12 @@ use ssh2_config::{HostParams, ParseRule, SshConfig};
 
 use crate::Result;
 
-/// The resolved Send host and its candidate signing identities.
+/// The resolved Send host and SSH agent endpoint.
 pub struct Settings {
     /// The server's base HTTP(S) URL.
     pub base: String,
     /// The agent socket or named pipe, when enabled.
     pub agent: Option<PathBuf>,
-    /// The configured identity paths in authentication order.
-    pub identities: Vec<PathBuf>,
-    /// Restrict authentication to the configured identity files.
-    pub identities_only: bool,
 }
 
 impl Settings {
@@ -41,23 +37,11 @@ impl Settings {
         .query("send");
         let base = endpoint(config.host_name.as_deref())?;
         let agent = agent_path(&home, &config)?;
-        let identities = config
-            .identity_file
-            .iter()
-            .flatten()
-            .filter(|path| path.as_path() != Path::new("none"))
-            .map(|path| expand_path(path, &home, &config))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            base,
-            agent,
-            identities,
-            identities_only: config.identities_only.unwrap_or_default(),
-        })
+        Ok(Self { base, agent })
     }
 }
 
-/// Expand the supported SSH identity and agent path tokens.
+/// Expand the supported SSH agent path tokens.
 fn expand_path(path: &Path, home: &Path, config: &HostParams) -> Result<PathBuf> {
     let Some(path) = path.to_str() else {
         return Ok(path.into());

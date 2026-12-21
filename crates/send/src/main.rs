@@ -8,7 +8,7 @@ use std::{
     env, fs,
     io::{Cursor, Read},
     num::NonZeroU64,
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 
@@ -16,7 +16,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use ssh_key::{HashAlg, LineEnding, PrivateKey, PublicKey, SshSig};
+use ssh_key::LineEnding;
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 
 /// Errors reported by the CLI.
@@ -32,7 +32,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// Try identity files first, then other agent keys, and print the download URL.
+/// Try keys from the SSH agent and print the download URL.
 fn run() -> Result<()> {
     let args::Command::Upload(args::Args { path, expiry }) = args::parse(
         env::args_os().skip(1),
@@ -52,50 +52,22 @@ fn run() -> Result<()> {
         return Err("expected a non-empty regular file".into());
     }
     let config = config::Settings::load()?;
+    let socket = config
+        .agent
+        .as_deref()
+        .ok_or("no SSH agent configured. Start an SSH agent and load an authorized key")?;
+    let agent_keys = agent::identities(socket)
+        .map_err(|error| format!("cannot list keys from the SSH agent: {error}"))?;
+    if agent_keys.is_empty() {
+        return Err("the SSH agent has no usable keys. Load an authorized key".into());
+    }
     let client = http_client()?;
     let nonce_url = format!("{}/api/v1/nonce", config.base);
     let upload_url = format!("{}/api/v1/upload", config.base);
-    let socket = config.agent.as_deref();
-    let files = config
-        .identities
-        .iter()
-        .map(|path| (Some(path.as_path()), None));
-    let agent_keys = std::iter::once_with(|| {
-        if config.identities_only {
-            return Vec::new();
-        }
-        socket
-            .and_then(|path| agent::identities(path).ok())
-            .unwrap_or_default()
-    })
-    .flatten()
-    .map(|key| (None, Some(key)));
-
     let mut attempted = false;
     let mut tried_agent_keys = HashSet::new();
-    for (key_path, agent_key) in files.chain(agent_keys) {
-        if let Some(key) = &agent_key
-            && tried_agent_keys.contains(key.key_data())
-        {
-            continue;
-        }
-        let mut private = None;
-        let public = agent_key
-            .or_else(|| {
-                socket?;
-                let path = key_path?;
-                let mut public_path = path.as_os_str().to_owned();
-                public_path.push(".pub");
-                PublicKey::read_openssh_file(PathBuf::from(public_path))
-                    .ok()
-                    .or_else(|| PublicKey::read_openssh_file(path).ok())
-            })
-            .or_else(|| {
-                private = PrivateKey::read_openssh_file(key_path?).ok();
-                socket?;
-                private.as_ref().map(|key| key.public_key().clone())
-            });
-        if private.is_none() && public.is_none() {
+    for key in &agent_keys {
+        if !tried_agent_keys.insert(key.key_data()) {
             continue;
         }
 
@@ -114,11 +86,7 @@ fn run() -> Result<()> {
         if STANDARD.decode_slice(&nonce, &mut challenge)? != challenge.len() {
             return Err("invalid challenge length".into());
         }
-        let signature = sign(socket, public.as_ref(), &challenge, || {
-            private.or_else(|| PrivateKey::read_openssh_file(key_path?).ok())
-        });
-        tried_agent_keys.extend(public.iter().map(|key| key.key_data().clone()));
-        let Some(signature) = signature else {
+        let Ok(signature) = agent::sign(socket, key, &challenge) else {
             continue;
         };
         attempted = true;
@@ -151,24 +119,8 @@ fn run() -> Result<()> {
     if attempted {
         Err("the server rejected the SSH identities".into())
     } else {
-        Err(
-            "no usable SSH identity found. Check IdentityFile or load the key into an SSH agent"
-                .into(),
-        )
+        Err("the SSH agent could not sign with any of its keys".into())
     }
-}
-
-/// Ask the agent first, then load and use the local private key if available.
-fn sign(
-    socket: Option<&Path>,
-    public: Option<&PublicKey>,
-    message: &[u8],
-    load_private: impl FnOnce() -> Option<PrivateKey>,
-) -> Option<SshSig> {
-    socket
-        .zip(public)
-        .and_then(|(socket, public)| agent::sign(socket, public, message).ok())
-        .or_else(|| load_private()?.sign("file", HashAlg::Sha512, message).ok())
 }
 
 /// Create a client that verifies TLS with the system roots or an explicit private CA.

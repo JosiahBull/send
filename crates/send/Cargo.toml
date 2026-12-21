@@ -12,7 +12,7 @@ base64.workspace = true
 getrandom = "0.4"
 serde_json.workspace = true
 ssh-encoding = "0.4.2"
-ssh-key = { workspace = true, features = ["crypto"] }
+ssh-key.workspace = true
 ssh2-config = "0.10.0"
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
 

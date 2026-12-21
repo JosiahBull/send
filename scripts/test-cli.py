@@ -202,7 +202,7 @@ def protocol_fixture(root, authorized, tls=None):
 
     with http_server(Protocol, tls) as endpoint:
         yield endpoint
-    assert rejected == 4, f"expected the wrong key to be tried first four times, got {rejected}"
+    assert rejected > 0, "expected the server to reject the unauthorized key"
 
 
 @contextmanager
@@ -267,47 +267,40 @@ def test(cli, server, root, inprocess=False):
     endpoint_fixture = real_server(server, root, public) if server else protocol_fixture(root, public, tls)
 
     with ssh_agent(root) as (agent_env, agent_config), endpoint_fixture as endpoint:
-        subprocess.run(["ssh-add", authorized], env=agent_env, check=True, timeout=10)
         config = root / "ssh_config"
-        env = dict(agent_env, SEND_URL=endpoint, SEND_SSH_CONFIG=str(config))
+        env = dict(agent_env, PATH="", SEND_URL=endpoint, SEND_SSH_CONFIG=str(config))
+        env.pop("SEND_CA_FILE", None)
         if "SSH_AUTH_SOCK" in env:
             env["SEND_TEST_AGENT_SOCKET"] = env.pop("SSH_AUTH_SOCK")
 
         host = "Host send\n    HostName example.test\n"
-        wrong_identity = f'    IdentityFile "{wrong.as_posix()}"\n'
-        authorized_identity = f'    IdentityFile "{authorized.as_posix()}"\n'
-        if ca:
-            env["PATH"] = ""
-            config.write_text(host + authorized_identity + "    IdentityAgent none\n")
-            local = root / "local.txt"
-            local.write_text("local private key over TLS")
-            failed = subprocess.run([cli, local], env=env, capture_output=True, text=True, timeout=15)
-            assert failed.returncode != 0 and not failed.stdout, failed
-            env["SEND_CA_FILE"] = str(ca)
-            signed = subprocess.run([cli, local], env=env, capture_output=True, text=True, timeout=15)
-            assert signed.returncode == 0, signed
-            with urllib.request.urlopen(signed.stdout.strip() + "/file", context=verify, timeout=10) as body:
-                assert body.read() == local.read_bytes()
-        authorized.unlink()
-        config.write_text(host + wrong_identity + "    IdentityAgent none\n")
         small = root / "small.txt"
-        small.write_text("wrong identity")
+        small.write_text("agent-only signing")
+
+        # A private key on disk is unusable even when selected in SSH configuration.
+        config.write_text(
+            host + f'    IdentityFile "{authorized.as_posix()}"\n' + "    IdentityAgent none\n"
+        )
+        failed = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
+        assert failed.returncode == 1 and "no SSH agent configured" in failed.stderr, failed
+        assert not failed.stdout, failed
+
+        subprocess.run(["ssh-add", wrong], env=agent_env, check=True, timeout=10)
+        config.write_text(host + agent_config)
+        if ca:
+            failed = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
+            assert failed.returncode == 1 and not failed.stdout, failed
+            assert "server rejected" not in failed.stderr, failed
+            env["SEND_CA_FILE"] = str(ca)
         rejected = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
         assert rejected.returncode == 1 and "server rejected" in rejected.stderr, rejected
 
-        home = root / "home"
-        default_key = home / ".ssh" / "id_ed25519"
-        default_key.parent.mkdir(parents=True)
-        default_key.write_bytes(wrong.read_bytes())
-        config.write_text(host + "    IdentityAgent none\n")
-        rejected = subprocess.run(
-            [cli, small], env=dict(env, HOME=str(home), USERPROFILE=str(home)),
-            capture_output=True, text=True, timeout=15,
-        )
-        assert rejected.returncode == 1 and "no usable SSH identity" in rejected.stderr, rejected
-
+        # Keep the authorized key only in the agent and ignore the stale selector.
+        subprocess.run(["ssh-add", authorized], env=agent_env, check=True, timeout=10)
+        authorized.unlink()
+        public_file.unlink()
         config.write_text(
-            host + wrong_identity + authorized_identity + agent_config + "    IdentitiesOnly yes\n"
+            host + agent_config + f'    IdentityFile "{wrong.as_posix()}"\n    IdentitiesOnly yes\n'
         )
         payload = root / ("large spaced.bin" if os.name == "nt" else 'large "quoted".bin')
         with payload.open("wb") as file:
@@ -321,19 +314,7 @@ def test(cli, server, root, inprocess=False):
             assert int(body.headers["Content-Length"]) == payload.stat().st_size
             assert hashlib.file_digest(body, "sha256").digest() == expected
 
-        # The authorized key now exists only in the agent and has no IdentityFile entry.
-        public_file.unlink()
-        config.write_text(host + wrong_identity + agent_config + "    IdentitiesOnly yes\n")
-        rejected = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
-        assert rejected.returncode == 1 and "server rejected" in rejected.stderr, rejected
-        assert not rejected.stdout, rejected
-
-        config.write_text(host + wrong_identity + agent_config + "    IdentitiesOnly no\n")
-        discovered = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
-        assert discovered.returncode == 0, discovered
-        with urllib.request.urlopen(discovered.stdout.strip() + "/file", context=verify, timeout=10) as body:
-            assert body.read() == small.read_bytes()
-    print("Verified IdentityFile priority, IdentitiesOnly, agent-only discovery, and a 16 MiB round trip.")
+    print("Verified agent-only signing, unauthorized key rejection, and a 16 MiB round trip.")
 
 
 def main():
