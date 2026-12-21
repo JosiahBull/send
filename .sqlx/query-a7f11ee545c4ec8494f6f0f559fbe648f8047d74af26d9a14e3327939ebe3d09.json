@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE uploads SET resumable_offset = ?, uploaded_at = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "a7f11ee545c4ec8494f6f0f559fbe648f8047d74af26d9a14e3327939ebe3d09"
+}

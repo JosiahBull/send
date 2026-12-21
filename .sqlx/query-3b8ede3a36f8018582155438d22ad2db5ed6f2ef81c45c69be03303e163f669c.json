@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT resumable_offset FROM uploads WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "resumable_offset",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "uploads",
+            "name": "resumable_offset"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "3b8ede3a36f8018582155438d22ad2db5ed6f2ef81c45c69be03303e163f669c"
+}
