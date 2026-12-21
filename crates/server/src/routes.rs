@@ -160,14 +160,15 @@ async fn create_resumable(
     username: String,
     request: ResumeRequest,
 ) -> ServerResult<impl IntoResponse> {
-    let token = uploads::resumable::create_resumable(
-        &state.uploads,
-        username,
-        request.file_name,
-        request.file_size,
-        Duration::from_secs(request.expiry_secs),
-    )
-    .await?;
+    let token = state
+        .uploads
+        .create_resumable(
+            username,
+            request.file_name,
+            request.file_size,
+            Duration::from_secs(request.expiry_secs),
+        )
+        .await?;
     Ok((
         StatusCode::CREATED,
         [(CACHE_CONTROL, "no-store")],
@@ -180,7 +181,7 @@ async fn create_resumable(
 }
 
 /// An authenticated session and its last committed state.
-struct ResumeSession(uuid::Uuid, uploads::resumable::ResumeStatus);
+struct ResumeSession(uuid::Uuid, uploads::ResumeStatus);
 
 impl FromRequestParts<AppState> for ResumeSession {
     type Rejection = ServerError;
@@ -198,7 +199,7 @@ impl FromRequestParts<AppState> for ResumeSession {
             .token()
             .parse()
             .map_err(|_| ServerError::Unauthorized)?;
-        let status = uploads::resumable::resumable_status(&state.uploads, token).await?;
+        let status = state.uploads.resumable_status(token).await?;
         Ok(Self(token, status))
     }
 }
@@ -224,7 +225,7 @@ async fn append_resumable(
             reason: "Missing or invalid Upload-Offset".into(),
         })?
         .parse::<u64>()?;
-    let status = uploads::resumable::append_resumable(&state.uploads, token, offset, chunk).await?;
+    let status = state.uploads.append_resumable(token, offset, chunk).await?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(status)))
 }
 

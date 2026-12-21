@@ -11,25 +11,27 @@ use std::{
     time::Duration,
 };
 
+use axum::body::Bytes;
 use bon::bon;
+use chrono::Utc;
 use database::Upload;
 use futures::{Stream, StreamExt};
 use human_friendly_ids::{UploadId, UploadIdDist};
 use rand::distr::Distribution;
-use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::error::{ServerError, ServerResult};
-
-pub mod resumable;
 
 /// An abstraction for managing the lifetime of file uploads.
 #[derive(Debug)]
 pub struct Uploads {
     /// A persistant link to the database, useful for persisting information about uploads.
     db_pool: sqlx::SqlitePool,
-    /// The total size of all files on the disk right now.
+    /// Cache bytes used by files or reserved for pending uploads.
     size_of_files_on_disk: Arc<AtomicU64>,
     /// The location of the cache directory on disk.
     cache_directory: PathBuf,
@@ -83,6 +85,47 @@ impl Drop for CacheReservation {
     }
 }
 
+/// Committed bytes and the download identifier once the upload is complete.
+#[derive(serde::Serialize)]
+pub struct ResumeStatus {
+    /// Offset at which the next chunk must start.
+    pub offset: u64,
+    /// Public download identifier after completion.
+    pub upload_id: Option<String>,
+}
+
+/// Read the offset for a resumable row, including completed sessions.
+async fn committed_offset(pool: &sqlx::SqlitePool, id: Uuid) -> ServerResult<Option<u64>> {
+    let offset = sqlx::query_scalar!("SELECT resumable_offset FROM uploads WHERE id = ?", id,)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    offset
+        .map(|offset| u64::try_from(offset).map_err(|_| ServerError::OverflowError))
+        .transpose()
+}
+
+/// Restore outstanding reservations including sessions that have yet to send data.
+async fn reserved_bytes(pool: &sqlx::SqlitePool) -> ServerResult<u64> {
+    let size = sqlx::query_scalar!(
+        "SELECT SUM(file_size) AS size FROM uploads
+         WHERE resumable_offset IS NOT NULL AND uploaded_at IS NULL AND deleted_at IS NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    u64::try_from(size.unwrap_or_default()).map_err(|_| ServerError::OverflowError)
+}
+
+/// Derive the stored upload ID so it can be shared in an ETag without leaking the token.
+fn session_id(token: Uuid) -> Uuid {
+    let digest = Sha256::digest(token.as_bytes());
+    Uuid::from_bytes(
+        *digest
+            .first_chunk::<16>()
+            .expect("SHA-256 produces 32 bytes"),
+    )
+}
+
 /// Uploads use this prefix until the complete file is ready to be published.
 const STAGING_PREFIX: &str = ".upload-";
 
@@ -127,7 +170,7 @@ impl Uploads {
         bookkeeping_interval: std::time::Duration,
     ) -> ServerResult<Self> {
         tokio::fs::create_dir_all(&cache_directory).await?;
-        let mut size_of_files_on_disk = resumable::reserved_bytes(&db_pool).await?;
+        let mut size_of_files_on_disk = reserved_bytes(&db_pool).await?;
         let mut entries = tokio::fs::read_dir(&cache_directory).await?;
         while let Some(entry) = entries.next_entry().await? {
             #[expect(
@@ -152,9 +195,7 @@ impl Uploads {
             if let Some(pending) = upload
                 .as_ref()
                 .filter(|upload| upload.uploaded_at.is_none() && upload.deleted_at.is_none())
-                && resumable::committed_offset(&db_pool, pending.id)
-                    .await?
-                    .is_some()
+                && committed_offset(&db_pool, pending.id).await?.is_some()
             {
                 // The declared size of this pending transfer was already counted above.
                 continue;
@@ -212,9 +253,7 @@ impl Uploads {
         let now = chrono::Utc::now();
         for mut upload in Upload::select_next_expiring(&self.db_pool, 0, 1000, now).await? {
             let pending = upload.uploaded_at.is_none()
-                && resumable::committed_offset(&self.db_pool, upload.id)
-                    .await?
-                    .is_some();
+                && committed_offset(&self.db_pool, upload.id).await?.is_some();
             let mut released = 0;
             if let Some(file_id) = upload.file_name_on_disk {
                 let path = self.cache_directory.join(file_id.to_string());
@@ -318,10 +357,7 @@ impl Uploads {
         T: Stream<Item = ServerResult<axum::body::Bytes>> + Unpin + Send,
     {
         let (key, upload) = self.prepare_upload(username, file_name, upload_size, expiry)?;
-        let mut reservation = CacheReservation {
-            used: Arc::clone(&self.size_of_files_on_disk),
-            bytes: 0,
-        };
+        let mut reservation = self.cache_reservation();
         let directory = self.cache_directory.clone();
         let (file, staging_path) = tokio::task::spawn_blocking(move || {
             tempfile::Builder::new()
@@ -359,6 +395,143 @@ impl Uploads {
         })
         .await?;
         Ok(key)
+    }
+
+    /// Reserve storage and issue a private token scoped to one transfer.
+    pub async fn create_resumable(
+        self: &Arc<Self>,
+        username: String,
+        file_name: String,
+        size: NonZeroU64,
+        expiry: Duration,
+    ) -> ServerResult<Uuid> {
+        let (_, mut upload) = self.prepare_upload(username, file_name, size, expiry)?;
+        let token = Uuid::new_v4();
+        upload.id = session_id(token);
+        let id = upload.id;
+        upload.file_name_on_disk = Some(Uuid::new_v4());
+        let service = Arc::clone(self);
+        self.finish(async move {
+            let mut reservation = service.cache_reservation();
+            reservation.grow(size.get(), service.max_allowed_cache_size.get())?;
+            let mut tx = service.db_pool.begin().await?;
+            upload.insert(&mut *tx).await?;
+            sqlx::query!("UPDATE uploads SET resumable_offset = 0 WHERE id = ?", id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            reservation.bytes = 0;
+            Ok(token)
+        })
+        .await
+    }
+
+    /// Read progress for a live resumable session.
+    pub async fn resumable_status(&self, token: Uuid) -> ServerResult<ResumeStatus> {
+        let _writes = self.resumable_writes.lock().await;
+        let (upload, offset) = self.resumable_upload(token).await?;
+        Ok(ResumeStatus {
+            offset,
+            upload_id: upload.uploaded_at.map(|_| upload.upload_key),
+        })
+    }
+
+    /// Append a fully received chunk and acknowledge progress only after it is durable.
+    pub async fn append_resumable(
+        self: &Arc<Self>,
+        token: Uuid,
+        offset: u64,
+        chunk: Bytes,
+    ) -> ServerResult<ResumeStatus> {
+        let service = Arc::clone(self);
+        self.finish(async move {
+            let _writes = service.resumable_writes.lock().await;
+            let (upload, committed) = service.resumable_upload(token).await?;
+            if offset != committed || upload.uploaded_at.is_some() {
+                return Err(ServerError::UploadOffsetConflict);
+            }
+            let len = u64::try_from(chunk.len()).map_err(|_| ServerError::OverflowError)?;
+            if len == 0 {
+                return Err(ServerError::BadRequest {
+                    reason: "Upload chunk is empty".into(),
+                });
+            }
+            let next_offset = offset
+                .checked_add(len)
+                .filter(|next| *next <= upload.file_size.get())
+                .ok_or(ServerError::FileTooBig)?;
+            let file_id = upload.file_name_on_disk.ok_or(ServerError::NotFound)?;
+            let path = service.cache_directory.join(file_id.to_string());
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create(committed == 0)
+                .truncate(false)
+                .open(path)
+                .await?;
+            let disk_len = file.metadata().await?.len();
+            if disk_len < committed {
+                return Err(ServerError::Internal(
+                    "Resumable file is shorter than its committed offset".into(),
+                ));
+            }
+            // A crash between syncing the file and updating SQLite can leave an
+            // unacknowledged suffix. Always overwrite it from the committed offset.
+            if disk_len > committed {
+                file.set_len(committed).await?;
+            }
+            file.seek(SeekFrom::Start(committed)).await?;
+            file.write_all(&chunk).await?;
+            file.flush().await?;
+            file.sync_all().await?;
+            if committed == 0 {
+                // Make the newly created directory entry durable before acknowledging it.
+                tokio::fs::File::open(&service.cache_directory)
+                    .await?
+                    .sync_all()
+                    .await?;
+            }
+            let now = Utc::now();
+            if upload.expires_at <= now {
+                return Err(ServerError::UploadExpired);
+            }
+            let completed_at = (next_offset == upload.file_size.get()).then_some(now);
+            let db_offset = i64::try_from(next_offset).map_err(|_| ServerError::OverflowError)?;
+            let id = upload.id;
+            sqlx::query!(
+                "UPDATE uploads SET resumable_offset = ?, uploaded_at = ? WHERE id = ?",
+                db_offset,
+                completed_at,
+                id,
+            )
+            .execute(&service.db_pool)
+            .await?;
+            Ok(ResumeStatus {
+                offset: next_offset,
+                upload_id: completed_at.map(|_| upload.upload_key),
+            })
+        })
+        .await
+    }
+
+    /// Load a session by its private bearer token and reject expired or ordinary uploads.
+    async fn resumable_upload(&self, token: Uuid) -> ServerResult<(Upload, u64)> {
+        let id = session_id(token);
+        let upload = Upload::select_by_id(&self.db_pool, id)
+            .await?
+            .filter(|upload| upload.deleted_at.is_none() && upload.expires_at > Utc::now())
+            .ok_or(ServerError::NotFound)?;
+        let offset = committed_offset(&self.db_pool, id)
+            .await?
+            .ok_or(ServerError::NotFound)?;
+        Ok((upload, offset))
+    }
+
+    /// Start tracking bytes claimed by an upload in the shared cache.
+    fn cache_reservation(&self) -> CacheReservation {
+        CacheReservation {
+            used: Arc::clone(&self.size_of_files_on_disk),
+            bytes: 0,
+        }
     }
 
     /// Keep filesystem and database changes running after the request is cancelled.
@@ -511,28 +684,28 @@ mod tests {
         let cache = tempfile::tempdir().expect("cache");
         let limit = NonZeroU64::new(4).expect("nonzero");
         let first = service(pool.clone(), cache.path()).await;
-        let token = resumable::create_resumable(
-            &first,
-            "test".into(),
-            "pending.txt".into(),
-            limit,
-            Duration::from_secs(2),
-        )
-        .await
-        .expect("reserve the whole cache");
+        let token = first
+            .create_resumable(
+                "test".into(),
+                "pending.txt".into(),
+                limit,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("reserve the whole cache");
         assert_eq!(std::fs::read_dir(cache.path()).expect("cache").count(), 0);
         drop(first);
 
         let restarted = service(pool, cache.path()).await;
         assert!(matches!(
-            resumable::create_resumable(
-                &restarted,
-                "test".into(),
-                "new.txt".into(),
-                limit,
-                Duration::from_secs(30)
-            )
-            .await,
+            restarted
+                .create_resumable(
+                    "test".into(),
+                    "new.txt".into(),
+                    limit,
+                    Duration::from_secs(30)
+                )
+                .await,
             Err(ServerError::FileTooBig)
         ));
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -541,18 +714,18 @@ mod tests {
             .await
             .expect("reclaim expired reservation");
         assert!(matches!(
-            resumable::resumable_status(&restarted, token).await,
+            restarted.resumable_status(token).await,
             Err(ServerError::NotFound)
         ));
-        resumable::create_resumable(
-            &restarted,
-            "test".into(),
-            "new.txt".into(),
-            limit,
-            Duration::from_secs(30),
-        )
-        .await
-        .expect("reuse the expired quota");
+        restarted
+            .create_resumable(
+                "test".into(),
+                "new.txt".into(),
+                limit,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("reuse the expired quota");
     }
 
     async fn submit(
