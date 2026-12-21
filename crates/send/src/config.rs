@@ -10,13 +10,18 @@ use ssh2_config::{HostParams, ParseRule, SshConfig};
 
 use crate::Result;
 
+/// The resolved Send host and its candidate signing identities.
 pub struct Settings {
+    /// The server's base HTTP(S) URL.
     pub base: String,
+    /// The agent socket or named pipe, when enabled.
     pub agent: Option<PathBuf>,
+    /// The configured identity paths in authentication order.
     pub identities: Vec<PathBuf>,
 }
 
 impl Settings {
+    /// Read the user's SSH configuration and resolve the Send host.
     pub fn load() -> Result<Self> {
         let home = env::home_dir().ok_or("cannot find the SSH home directory")?;
         let explicit = env::var_os("SEND_SSH_CONFIG");
@@ -53,6 +58,7 @@ impl Settings {
     }
 }
 
+/// Expand the supported SSH identity and agent path tokens.
 fn expand_path(path: &Path, home: &Path, config: &HostParams) -> Result<PathBuf> {
     let Some(path) = path.to_str() else {
         return Ok(path.into());
@@ -85,6 +91,7 @@ fn expand_path(path: &Path, home: &Path, config: &HostParams) -> Result<PathBuf>
     Ok(expanded.into())
 }
 
+/// Resolve the configured agent override and platform default.
 fn agent_path(home: &Path, config: &HostParams) -> Result<Option<PathBuf>> {
     if let Some(value) = config.identity_agent.as_deref() {
         if value == "none" {
@@ -108,6 +115,7 @@ fn agent_path(home: &Path, config: &HostParams) -> Result<Option<PathBuf>> {
     Ok(socket)
 }
 
+/// Resolve and validate the HTTP(S) destination for signed requests.
 fn endpoint(host: Option<&str>) -> Result<String> {
     let url = match env::var("SEND_URL") {
         Ok(url) => url,

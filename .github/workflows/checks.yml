@@ -27,12 +27,30 @@ jobs:
       - run: cargo test --locked --workspace --all-features
       - name: Test the distributed Linux CLI
         run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config openssl openssh-client
           rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-src
-          ./scripts/build-cli.sh x86_64-unknown-linux-musl
+          ./scripts/build-cli.sh x86_64-unknown-linux-gnu
           cargo build --locked -p server
-          python3 scripts/test-cli.py target/x86_64-unknown-linux-musl/cli/send --server target/debug/server
+          python3 scripts/test-cli.py target/x86_64-unknown-linux-gnu/cli/send --server target/debug/server
+          python3 scripts/test-cli.py target/x86_64-unknown-linux-gnu/cli/send --protocol-fixture --inprocess-tls
       - uses: taiki-e/install-action@cargo-audit
       - run: cargo audit
+
+  cli-macos:
+    name: Test macOS CLI
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test the distributed macOS CLI
+        run: |
+          rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-src
+          target=$(rustc +nightly-2026-12-08 --print host-tuple)
+          ./scripts/build-cli.sh "$target"
+          python3 scripts/test-cli.py "target/$target/cli/send" --protocol-fixture --inprocess-tls
 
   cli-windows-build:
     name: Build Windows CLI (${{ matrix.target }})
@@ -58,6 +76,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends "$COMPILER"
           rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-src
           ./scripts/build-cli.sh "$TARGET"
+          objdump="${TARGET%%-win7*}-w64-mingw32-objdump"
+          "$objdump" -p "target/$TARGET/cli/send.exe" > "$RUNNER_TEMP/send-imports"
+          if grep -qiE 'DLL Name: (combase|bcryptprimitives)\.dll' "$RUNNER_TEMP/send-imports"; then
+            echo "Windows 7 build imports a newer Windows DLL" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: send-${{ matrix.target }}
@@ -86,10 +110,10 @@ jobs:
         run: |
           Set-Service ssh-agent -StartupType Manual
           Start-Service ssh-agent
-          $env:Path = "$env:WINDIR\System32\OpenSSH;$env:Path"
+          $env:Path = "$env:WINDIR\System32\OpenSSH;${env:ProgramFiles}\Git\usr\bin;$env:Path"
           ./target/windows/send.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/test-cli.py target/windows/send.exe --protocol-fixture
+          python scripts/test-cli.py target/windows/send.exe --protocol-fixture --inprocess-tls
 
   configuration:
     name: Workflow and container checks

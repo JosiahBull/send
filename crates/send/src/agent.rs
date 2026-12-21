@@ -10,6 +10,7 @@ use std::{
 use crate::Result;
 
 #[cfg(unix)]
+/// Open a local SSH agent transport.
 fn connect(path: &Path) -> Result<impl Read + Write> {
     use std::{os::unix::net::UnixStream, time::Duration};
     let socket = UnixStream::connect(path)?;
@@ -19,6 +20,7 @@ fn connect(path: &Path) -> Result<impl Read + Write> {
 }
 
 #[cfg(windows)]
+/// Open a local SSH agent transport.
 fn connect(path: &Path) -> Result<impl Read + Write> {
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     use windows_sys::Win32::{

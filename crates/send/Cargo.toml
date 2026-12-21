@@ -7,30 +7,18 @@ authors.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[[bin]]
-name = "send"
-path = "src/main.rs"
-test = false
-
 [dependencies]
-base64 = { workspace = true, features = ["alloc"] }
-itoa.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
+base64.workspace = true
+getrandom = "0.4"
+serde_json.workspace = true
+ssh-encoding = "0.4.2"
+ssh-key = { workspace = true, features = ["crypto"] }
+ssh2-config = "0.10.0"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Console",
-    "Win32_System_Environment",
-    "Win32_System_IO",
-    "Win32_System_Pipes",
-    "Win32_System_Threading",
-    "Win32_UI_Shell",
-] }
+# dirs-sys also resolves to 0.59 in Cargo.lock so this supports Windows 7.
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [lints]
 workspace = true

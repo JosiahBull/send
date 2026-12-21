@@ -11,15 +11,15 @@ rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-s
 ./scripts/build-cli.sh
 ```
 
-The CLI uses `curl` 7.55 or later and OpenSSH's `ssh` and `ssh-keygen -Y sign` from your PATH. SSH signing is available in OpenSSH 8.1 and later. Some older system packages need newer standalone builds of these tools.
+The CLI reads SSH configuration and signs challenges in process. It streams uploads using the system TLS library and can sign with an unencrypted Ed25519, ECDSA, or RSA private key or a running SSH agent. The CLI has no runtime dependency on curl or the OpenSSH executables.
 
 | Platform | Build targets |
 | --- | --- |
-| Linux | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` |
+| Linux | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` |
 | macOS | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
-| Windows 7, 8, 10, and 11 | `x86_64-win7-windows-gnu`, `i686-win7-windows-gnu` |
+| Windows, targeting Windows 7 or later | `x86_64-win7-windows-gnu`, `i686-win7-windows-gnu` |
 
-The Linux executable links musl statically for use on Debian, Ubuntu, NixOS, Rocky Linux, Fedora, CentOS, and Linux-based TrueNAS. The macOS build works with the same CLI on both supported macOS versions. On Windows, install versions of [curl](https://curl.se/windows/) and [Win32 OpenSSH](https://github.com/PowerShell/Win32-OpenSSH/wiki/Install-Win32-OpenSSH) that support your Windows version. Add both to PATH and start the OpenSSH Authentication Agent service before using agent-backed keys.
+The Linux executable links your distribution's OpenSSL libraries and glibc. Build against the oldest compatible distribution you plan to deploy on, using its OpenSSL development package and `pkg-config`. macOS uses Security.framework and Windows uses Schannel. On Windows 7 the server must offer TLS 1.2 with a compatible cipher suite.
 
 Pass a target to build explicitly, for example `./scripts/build-cli.sh x86_64-win7-windows-gnu`. Windows cross-builds require the corresponding MinGW-w64 compiler. The output is `target/<target>/cli/send` (`send.exe` on Windows).
 
@@ -35,7 +35,7 @@ Host send
 send ./file.txt
 ```
 
-The CLI prints the download page URL. It tries configured identities in order with a fresh challenge for each, and can use keys already loaded in your SSH agent. Load encrypted keys with `ssh-add` before uploading. Set `SEND_URL` for a custom endpoint or port, `SEND_SSH_CONFIG` for an alternate SSH config, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
+The CLI prints the download page URL and tries configured identities in order with a fresh challenge for each. For an encrypted key, load it into a running agent and keep its matching public key available. The CLI uses the local agent socket or Windows named pipe; SSH config rules that execute commands are skipped. Set `SEND_URL` for a custom endpoint, `SEND_SSH_CONFIG` for an alternate SSH config, `SEND_CA_FILE` to trust a private CA instead of the system roots, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
 
 ## Running with Docker Compose
 
@@ -63,7 +63,7 @@ SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets --all-features
 cargo audit
 ```
 
-CI exercises the distributed Linux and Windows CLI binaries. To run the CLI smoke test against a local Send server build, use `python3 scripts/test-cli.py <path-to-send> --server target/debug/server`.
+CI exercises TLS, SSH-agent fallback, and streamed uploads on Linux, macOS, and Windows. The test fixture uses OpenSSL and OpenSSH to generate certificates and verify signatures, and runs the built CLI with an empty PATH. Run it locally with `python3 scripts/test-cli.py <path-to-send> --protocol-fixture --inprocess-tls`, or use `--server target/debug/server` to exercise a local Send server.
 
 Run `./scripts/docker-build.sh` to build the local `send:local` image. After changing SQL queries, run `./scripts/codegen.sh` with SQLx CLI 0.9 installed to refresh the offline metadata.
 
