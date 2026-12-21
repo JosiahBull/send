@@ -208,12 +208,11 @@ def protocol_fixture(root, authorized, tls=None):
 @contextmanager
 def ssh_agent(root):
     env = os.environ.copy()
+    env.pop("SSH_AUTH_SOCK", None)
     if os.name == "nt":
         # Native Win32 OpenSSH uses the Windows ssh-agent service's named pipe.
-        env.pop("SSH_AUTH_SOCK", None)
-        yield env, ""
+        yield env
         return
-    env.pop("SSH_AUTH_SOCK", None)
     agent_socket = root / "agent.sock"
     log = root / "agent.log"
     with log.open("wb") as output:
@@ -223,7 +222,7 @@ def ssh_agent(root):
         try:
             wait_for(agent_socket.is_socket, process, log)
             env["SSH_AUTH_SOCK"] = str(agent_socket)
-            yield env, "    IdentityAgent $SEND_TEST_AGENT_SOCKET\n"
+            yield env
         finally:
             stop(process)
 
@@ -266,27 +265,34 @@ def test(cli, server, root, inprocess=False):
     public = public_file.read_bytes()
     endpoint_fixture = real_server(server, root, public) if server else protocol_fixture(root, public, tls)
 
-    with ssh_agent(root) as (agent_env, agent_config), endpoint_fixture as endpoint:
-        config = root / "ssh_config"
-        env = dict(agent_env, PATH="", SEND_URL=endpoint, SEND_SSH_CONFIG=str(config))
+    with ssh_agent(root) as agent_env, endpoint_fixture as endpoint:
+        home = root / "home"
+        config = home / ".ssh" / "config"
+        config.parent.mkdir(parents=True)
+        config.write_text(
+            "Host send\n    HostName example.test\n    IdentityAgent none\n"
+            f'    IdentityFile "{authorized.as_posix()}"\n'
+        )
+        env = dict(agent_env, PATH="", HOME=str(home), USERPROFILE=str(home))
         env.pop("SEND_CA_FILE", None)
-        if "SSH_AUTH_SOCK" in env:
-            env["SEND_TEST_AGENT_SOCKET"] = env.pop("SSH_AUTH_SOCK")
-
-        host = "Host send\n    HostName example.test\n"
+        env.pop("SEND_URL", None)
         small = root / "small.txt"
         small.write_text("agent-only signing")
 
-        # A private key on disk is unusable even when selected in SSH configuration.
-        config.write_text(
-            host + f'    IdentityFile "{authorized.as_posix()}"\n' + "    IdentityAgent none\n"
-        )
         failed = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
-        assert failed.returncode == 1 and "no SSH agent configured" in failed.stderr, failed
+        assert failed.returncode == 1 and "set SEND_URL" in failed.stderr, failed
+        assert not failed.stdout, failed
+
+        env["SEND_URL"] = endpoint + "/"
+        missing_socket = rf"\\.\pipe\missing-{root.name}" if os.name == "nt" else root / "missing.sock"
+        failed = subprocess.run(
+            [cli, small], env=dict(env, SSH_AUTH_SOCK=str(missing_socket)),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert failed.returncode == 1 and "cannot list keys from the SSH agent" in failed.stderr, failed
         assert not failed.stdout, failed
 
         subprocess.run(["ssh-add", wrong], env=agent_env, check=True, timeout=10)
-        config.write_text(host + agent_config)
         if ca:
             failed = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
             assert failed.returncode == 1 and not failed.stdout, failed
@@ -295,13 +301,10 @@ def test(cli, server, root, inprocess=False):
         rejected = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
         assert rejected.returncode == 1 and "server rejected" in rejected.stderr, rejected
 
-        # Keep the authorized key only in the agent and ignore the stale selector.
+        # The authorized key exists only in the agent, and the SSH config is ignored.
         subprocess.run(["ssh-add", authorized], env=agent_env, check=True, timeout=10)
         authorized.unlink()
         public_file.unlink()
-        config.write_text(
-            host + agent_config + f'    IdentityFile "{wrong.as_posix()}"\n    IdentitiesOnly yes\n'
-        )
         payload = root / ("large spaced.bin" if os.name == "nt" else 'large "quoted".bin')
         with payload.open("wb") as file:
             for _ in range(16):
@@ -314,7 +317,7 @@ def test(cli, server, root, inprocess=False):
             assert int(body.headers["Content-Length"]) == payload.stat().st_size
             assert hashlib.file_digest(body, "sha256").digest() == expected
 
-    print("Verified agent-only signing, unauthorized key rejection, and a 16 MiB round trip.")
+    print("Verified environment-only configuration, agent signing, and a 16 MiB round trip.")
 
 
 def main():

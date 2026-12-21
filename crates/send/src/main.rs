@@ -1,6 +1,5 @@
 mod agent;
 mod args;
-/// Read SSH settings and select the Send endpoint.
 mod config;
 
 use std::{
@@ -52,10 +51,7 @@ fn run() -> Result<()> {
         return Err("expected a non-empty regular file".into());
     }
     let config = config::Settings::load()?;
-    let socket = config
-        .agent
-        .as_deref()
-        .ok_or("no SSH agent configured. Start an SSH agent and load an authorized key")?;
+    let socket = &config.agent;
     let agent_keys = agent::identities(socket)
         .map_err(|error| format!("cannot list keys from the SSH agent: {error}"))?;
     if agent_keys.is_empty() {

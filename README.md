@@ -23,19 +23,15 @@ The Linux executable links your distribution's OpenSSL libraries and glibc. Buil
 
 Pass a target to build explicitly, for example `./scripts/build-cli.sh x86_64-win7-windows-gnu`. Windows cross-builds require the corresponding MinGW-w64 compiler. The output is `target/<target>/cli/send` (`send.exe` on Windows).
 
-Add an entry to your SSH config with your Send server's HTTPS hostname, then load a key the server trusts into your SSH agent.
-
-```sshconfig
-Host send
-    HostName send.example.com
-```
+Set `SEND_URL` to your HTTPS server URL and load a key the server trusts into your SSH agent.
 
 ```bash
 ssh-add ~/.ssh/id_ed25519
+export SEND_URL=https://send.example.com
 send ./file.txt
 ```
 
-The CLI tries the keys listed by the agent with a fresh challenge for each, then prints the download page URL. It uses the local agent socket or Windows named pipe. Set `IdentityAgent` under `Host send` to override the agent endpoint. Set `SEND_URL` for a custom endpoint, `SEND_SSH_CONFIG` for an alternate SSH config, `SEND_CA_FILE` to trust a private CA instead of the system roots, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
+The CLI connects to the agent at `SSH_AUTH_SOCK`. On Windows it defaults to `\\.\pipe\openssh-ssh-agent` when `SSH_AUTH_SOCK` is unset. It tries the keys listed by the agent with a fresh challenge for each, then prints the download page URL. Set `SEND_CA_FILE` to trust a private CA instead of the system roots, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
 
 ## Running with Docker Compose
 

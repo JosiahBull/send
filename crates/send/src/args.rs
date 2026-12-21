@@ -9,7 +9,8 @@ use std::{
 use crate::Result;
 
 /// Help text for the single-file upload command.
-pub const USAGE: &str = "Usage: send [--] <file>\nUses the SSH Host send entry. SEND_URL can override the HTTPS endpoint.";
+pub const USAGE: &str =
+    "Usage: send [--] <file>\nSet SEND_URL to the Send server URL and use a running SSH agent.";
 
 /// The default six-hour expiry in seconds.
 const DEFAULT_EXPIRY: NonZeroU64 = NonZeroU64::new(21_600).expect("default expiry is positive");
