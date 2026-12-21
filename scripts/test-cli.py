@@ -264,14 +264,19 @@ def test(cli, server, root, inprocess=False):
     public_file = authorized.with_suffix(".pub")
     pem = root / "direct signer.pem"
     subprocess.run(
-        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", pem],
+        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+         "-pkeyopt", "rsa_keygen_pubexp:65537", "-out", pem],
         check=True, capture_output=True, timeout=15,
     )
-    # OpenSSH may require owner-only file permissions when exporting a public key.
-    pem.chmod(0o600)
-    pem_public = subprocess.run(
-        ["ssh-keygen", "-y", "-f", pem], check=True, capture_output=True, timeout=10,
+    modulus = subprocess.run(
+        ["openssl", "rsa", "-in", pem, "-noout", "-modulus"], check=True, capture_output=True, timeout=10,
     ).stdout
+    # SSH public key blobs use length-prefixed fields and signed big-endian integers.
+    modulus_bytes = bytes.fromhex(modulus.decode("ascii").partition("=")[2])
+    fields = (b"ssh-rsa", b"\x01\x00\x01", b"\x00" + modulus_bytes)
+    pem_public = b"ssh-rsa " + base64.b64encode(
+        b"".join(len(field).to_bytes(4, "big") + field for field in fields)
+    ) + b"\n"
     public = public_file.read_bytes() + pem_public
     endpoint_fixture = real_server(server, root, public) if server else protocol_fixture(root, public, tls)
 
