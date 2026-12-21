@@ -295,6 +295,17 @@ def test(cli, server, root, inprocess=False):
         rejected = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
         assert rejected.returncode == 1 and "server rejected" in rejected.stderr, rejected
 
+        home = root / "home"
+        default_key = home / ".ssh" / "id_ed25519"
+        default_key.parent.mkdir(parents=True)
+        default_key.write_bytes(wrong.read_bytes())
+        config.write_text(host + "    IdentityAgent none\n")
+        rejected = subprocess.run(
+            [cli, small], env=dict(env, HOME=str(home), USERPROFILE=str(home)),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert rejected.returncode == 1 and "no usable SSH identity" in rejected.stderr, rejected
+
         config.write_text(
             host + wrong_identity + authorized_identity + agent_config + "    IdentitiesOnly yes\n"
         )

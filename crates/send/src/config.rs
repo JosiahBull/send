@@ -41,17 +41,13 @@ impl Settings {
         .query("send");
         let base = endpoint(config.host_name.as_deref())?;
         let agent = agent_path(&home, &config)?;
-        let identities = if let Some(paths) = &config.identity_file {
-            paths
-                .iter()
-                .filter(|path| path.as_path() != Path::new("none"))
-                .map(|path| expand_path(path, &home, &config))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            ["id_ed25519", "id_ecdsa", "id_rsa"]
-                .map(|name| home.join(".ssh").join(name))
-                .to_vec()
-        };
+        let identities = config
+            .identity_file
+            .iter()
+            .flatten()
+            .filter(|path| path.as_path() != Path::new("none"))
+            .map(|path| expand_path(path, &home, &config))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             base,
             agent,

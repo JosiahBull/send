@@ -1,12 +1,13 @@
-#![forbid(unsafe_code)]
-
 mod agent;
+mod args;
 /// Read SSH settings and select the Send endpoint.
 mod config;
 
 use std::{
+    collections::HashSet,
     env, fs,
     io::{Cursor, Read},
+    num::NonZeroU64,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -21,10 +22,6 @@ use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 /// Errors reported by the CLI.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Help text for the single-file upload command.
-const USAGE: &str =
-    "Usage: send <file>\nUses the SSH Host send entry. SEND_URL can override the HTTPS endpoint.";
-
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -37,14 +34,13 @@ fn main() -> std::process::ExitCode {
 
 /// Try identity files first, then other agent keys, and print the download URL.
 fn run() -> Result<()> {
-    let mut args = env::args_os().skip(1);
-    let path = match (args.next(), args.next()) {
-        (Some(arg), None) if arg == "-h" || arg == "--help" => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        (Some(arg), None) => PathBuf::from(arg),
-        _ => return Err(USAGE.into()),
+    let args::Command::Upload(args::Args { path, expiry }) = args::parse(
+        env::args_os().skip(1),
+        env::var_os("SEND_EXPIRY_SECS").as_deref(),
+    )?
+    else {
+        println!("{}", args::USAGE);
+        return Ok(());
     };
     let name = path
         .file_name()
@@ -55,11 +51,6 @@ fn run() -> Result<()> {
     if !info.is_file() || size == 0 {
         return Err("expected a non-empty regular file".into());
     }
-    let expiry = env::var("SEND_EXPIRY_SECS").map_or(Ok(21_600), |value| value.parse::<u64>())?;
-    if expiry == 0 {
-        return Err("SEND_EXPIRY_SECS must be greater than zero".into());
-    }
-
     let config = config::Settings::load()?;
     let client = http_client()?;
     let nonce_url = format!("{}/api/v1/nonce", config.base);
@@ -81,12 +72,10 @@ fn run() -> Result<()> {
     .map(|key| (None, Some(key)));
 
     let mut attempted = false;
-    let mut tried_agent_keys = Vec::<PublicKey>::new();
+    let mut tried_agent_keys = HashSet::new();
     for (key_path, agent_key) in files.chain(agent_keys) {
         if let Some(key) = &agent_key
-            && tried_agent_keys
-                .iter()
-                .any(|tried| tried.key_data() == key.key_data())
+            && tried_agent_keys.contains(key.key_data())
         {
             continue;
         }
@@ -128,7 +117,7 @@ fn run() -> Result<()> {
         let signature = sign(socket, public.as_ref(), &challenge, || {
             private.or_else(|| PrivateKey::read_openssh_file(key_path?).ok())
         });
-        tried_agent_keys.extend(public);
+        tried_agent_keys.extend(public.iter().map(|key| key.key_data().clone()));
         let Some(signature) = signature else {
             continue;
         };
@@ -211,7 +200,7 @@ fn upload(
     path: &Path,
     name: &str,
     size: u64,
-    expiry: u64,
+    expiry: NonZeroU64,
 ) -> Result<ureq::http::Response<ureq::Body>> {
     let mut random = [0; 24];
     getrandom::fill(&mut random).map_err(|_| "could not generate upload boundary")?;

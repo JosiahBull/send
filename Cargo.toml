@@ -71,7 +71,7 @@ panic = "abort"
 
 # Define lints for the workspace
 [workspace.lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"
