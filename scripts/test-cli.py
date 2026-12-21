@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -21,12 +22,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @contextmanager
-def http_server(handler):
+def http_server(handler, tls=None):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        if tls:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}"
+            scheme = "https" if tls else "http"
+            yield f"{scheme}://127.0.0.1:{server.server_port}"
         finally:
             server.shutdown()
             thread.join()
@@ -116,7 +120,7 @@ def real_server(binary, root, authorized):
 
 
 @contextmanager
-def protocol_fixture(root, authorized):
+def protocol_fixture(root, authorized, tls=None):
     """Use the wire protocol on Windows, where the Unix server does not build."""
     allowed = root / "allowed_signers"
     allowed.write_bytes(b"send-test " + authorized)
@@ -126,6 +130,12 @@ def protocol_fixture(root, authorized):
     rejected = 0
 
     class Protocol(Handler):
+        protocol_version = "HTTP/1.1"
+
+        def handle_expect_100(self):
+            # Send verifies the signature before it accepts an upload body.
+            return True
+
         def do_GET(self):
             if self.path == "/api/v1/nonce":
                 nonce = base64.b64encode(os.urandom(32)).decode("ascii")
@@ -162,12 +172,25 @@ def protocol_fixture(root, authorized):
             )
             if check.returncode:
                 rejected += 1
+                self.close_connection = True
                 self.reply(401)
                 return
+            if self.headers.get("Expect", "").lower() == "100-continue":
+                self.send_response_only(100)
+                self.end_headers()
             headers = f"Content-Type: {self.headers['Content-Type']}\r\n\r\n".encode()
-            length = int(self.headers["Content-Length"])
-            assert 0 < length < 20 * 1024 * 1024
-            mime = BytesParser(policy=policy.default).parsebytes(headers + self.rfile.read(length))
+            limit = 20 * 1024 * 1024
+            if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+                body = bytearray()
+                while size := int(self.rfile.readline(128).split(b";", 1)[0], 16):
+                    assert len(body) + size < limit
+                    body.extend(self.rfile.read(size))
+                    assert self.rfile.read(2) == b"\r\n"
+            else:
+                size = int(self.headers["Content-Length"])
+                assert 0 < size < limit
+                body = self.rfile.read(size)
+            mime = BytesParser(policy=policy.default).parsebytes(headers + body)
             parts = {
                 part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
                 for part in mime.iter_parts()
@@ -176,7 +199,7 @@ def protocol_fixture(root, authorized):
             assert len(payload) == int(parts["file_size"])
             self.reply(200, b'"test-upload"')
 
-    with http_server(Protocol) as endpoint:
+    with http_server(Protocol, tls) as endpoint:
         yield endpoint
     assert rejected == 2, f"expected one rejection in each CLI invocation, got {rejected}"
 
@@ -204,16 +227,45 @@ def ssh_agent(root):
             stop(process)
 
 
-def test(cli, server, root):
+def test(cli, server, root, inprocess=False):
+    tls = None
+    ca = None
+    if inprocess:
+        ca = root / "ca.pem"
+        ca_key = root / "ca.key"
+        tls_key = root / "tls.key"
+        tls_cert = root / "tls.pem"
+        csr = root / "tls.csr"
+        extensions = root / "tls.ext"
+        extensions.write_text(
+            "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n"
+            "authorityKeyIdentifier=keyid,issuer\nsubjectKeyIdentifier=hash\n"
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+        )
+        for command in (
+            ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "1",
+             "-subj", "/CN=Send test CA", "-addext", "basicConstraints=critical,CA:TRUE",
+             "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash",
+             "-keyout", ca_key, "-out", ca],
+            ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+             "-keyout", tls_key, "-out", csr],
+            ["x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial",
+             "-extfile", extensions, "-days", "1", "-out", tls_cert],
+        ):
+            subprocess.run(["openssl", *command], check=True, capture_output=True)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.maximum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(tls_cert, tls_key)
+    verify = ssl.create_default_context(cafile=str(ca)) if ca else None
+
     wrong, authorized = root / "wrong key", root / "agent only key"
     for key in (wrong, authorized):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
     public = (root / "agent only key.pub").read_bytes()
-    endpoint_fixture = real_server(server, root, public) if server else protocol_fixture(root, public)
+    endpoint_fixture = real_server(server, root, public) if server else protocol_fixture(root, public, tls)
 
     with ssh_agent(root) as (agent_env, agent_config), endpoint_fixture as endpoint:
         subprocess.run(["ssh-add", authorized], env=agent_env, check=True, timeout=10)
-        authorized.unlink()
         config = root / "ssh_config"
         env = dict(agent_env, SEND_URL=endpoint, SEND_SSH_CONFIG=str(config))
         if "SSH_AUTH_SOCK" in env:
@@ -221,6 +273,20 @@ def test(cli, server, root):
 
         host = "Host send\n    HostName example.test\n"
         wrong_identity = f'    IdentityFile "{wrong.as_posix()}"\n'
+        authorized_identity = f'    IdentityFile "{authorized.as_posix()}"\n'
+        if ca:
+            env["PATH"] = ""
+            config.write_text(host + authorized_identity + "    IdentityAgent none\n")
+            local = root / "local.txt"
+            local.write_text("local private key over TLS")
+            failed = subprocess.run([cli, local], env=env, capture_output=True, text=True, timeout=15)
+            assert failed.returncode != 0 and not failed.stdout, failed
+            env["SEND_CA_FILE"] = str(ca)
+            signed = subprocess.run([cli, local], env=env, capture_output=True, text=True, timeout=15)
+            assert signed.returncode == 0, signed
+            with urllib.request.urlopen(signed.stdout.strip() + "/file", context=verify, timeout=10) as body:
+                assert body.read() == local.read_bytes()
+        authorized.unlink()
         config.write_text(host + wrong_identity + "    IdentityAgent none\n")
         small = root / "small.txt"
         small.write_text("wrong identity")
@@ -228,7 +294,7 @@ def test(cli, server, root):
         assert rejected.returncode == 1 and "server rejected" in rejected.stderr, rejected
 
         config.write_text(
-            host + wrong_identity + f'    IdentityFile "{authorized.as_posix()}"\n' + agent_config
+            host + wrong_identity + authorized_identity + agent_config
         )
         payload = root / ("large spaced.bin" if os.name == "nt" else 'large "quoted".bin')
         with payload.open("wb") as file:
@@ -238,7 +304,7 @@ def test(cli, server, root):
         assert upload.returncode == 0, upload
         with payload.open("rb") as original:
             expected = hashlib.file_digest(original, "sha256").digest()
-        with urllib.request.urlopen(upload.stdout.strip() + "/file", timeout=20) as body:
+        with urllib.request.urlopen(upload.stdout.strip() + "/file", context=verify, timeout=20) as body:
             assert int(body.headers["Content-Length"]) == payload.stat().st_size
             assert hashlib.file_digest(body, "sha256").digest() == expected
     print("Rejected the wrong key, fell back to an agent-only key, and round-tripped 16 MiB.")
@@ -250,10 +316,13 @@ def main():
     fixture = parser.add_mutually_exclusive_group(required=True)
     fixture.add_argument("--server", type=Path)
     fixture.add_argument("--protocol-fixture", action="store_true")
+    parser.add_argument("--inprocess-tls", action="store_true")
     args = parser.parse_args()
+    if args.server and args.inprocess_tls:
+        parser.error("--inprocess-tls requires --protocol-fixture")
     server = args.server.resolve() if args.server else None
     with tempfile.TemporaryDirectory(prefix="send-cli-", dir=None if os.name == "nt" else "/tmp") as root:
-        test(args.cli.resolve(), server, Path(root))
+        test(args.cli.resolve(), server, Path(root), args.inprocess_tls)
 
 
 if __name__ == "__main__":
