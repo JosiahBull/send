@@ -24,7 +24,8 @@ case "$target" in
 esac
 
 export CARGO_PROFILE_CLI_PANIC=immediate-abort
-export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Z fmt-debug=none -Z location-detail=none"
+# ureq uses Debug formatting when writing the HTTP version to the wire.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Z location-detail=none"
 if [[ $target != *-windows-gnu ]]; then
     RUSTFLAGS="$RUSTFLAGS -C force-unwind-tables=no"
 fi
