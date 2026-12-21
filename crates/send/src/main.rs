@@ -35,7 +35,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// Try the configured identities in order and print the resulting download URL.
+/// Try identity files first, then other agent keys, and print the download URL.
 fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let path = match (args.next(), args.next()) {
@@ -64,18 +64,49 @@ fn run() -> Result<()> {
     let client = http_client()?;
     let nonce_url = format!("{}/api/v1/nonce", config.base);
     let upload_url = format!("{}/api/v1/upload", config.base);
+    let socket = config.agent.as_deref();
+    let files = config
+        .identities
+        .iter()
+        .map(|path| (Some(path.as_path()), None));
+    let agent_keys = std::iter::once_with(|| {
+        if config.identities_only {
+            return Vec::new();
+        }
+        socket
+            .and_then(|path| agent::identities(path).ok())
+            .unwrap_or_default()
+    })
+    .flatten()
+    .map(|key| (None, Some(key)));
+
     let mut attempted = false;
-    for key_path in config.identities {
-        let key = PrivateKey::read_openssh_file(&key_path).ok();
-        let public = config.agent.as_ref().and_then(|_| {
-            let mut public_path = key_path.as_os_str().to_owned();
-            public_path.push(".pub");
-            PublicKey::read_openssh_file(PathBuf::from(public_path))
-                .ok()
-                .or_else(|| PublicKey::read_openssh_file(&key_path).ok())
-                .or_else(|| key.as_ref().map(|key| key.public_key().clone()))
-        });
-        if key.is_none() && public.is_none() {
+    let mut tried_agent_keys = Vec::<PublicKey>::new();
+    for (key_path, agent_key) in files.chain(agent_keys) {
+        if let Some(key) = &agent_key
+            && tried_agent_keys
+                .iter()
+                .any(|tried| tried.key_data() == key.key_data())
+        {
+            continue;
+        }
+        let mut private = None;
+        let public = agent_key
+            .or_else(|| {
+                socket?;
+                let path = key_path?;
+                let mut public_path = path.as_os_str().to_owned();
+                public_path.push(".pub");
+                PublicKey::read_openssh_file(PathBuf::from(public_path))
+                    .ok()
+                    .or_else(|| PublicKey::read_openssh_file(path).ok())
+            })
+            .or_else(|| {
+                private = PrivateKey::read_openssh_file(key_path?).ok();
+                socket?;
+                private.as_ref().map(|key| key.public_key().clone())
+            });
+        if private.is_none() && public.is_none() {
             continue;
         }
 
@@ -94,12 +125,11 @@ fn run() -> Result<()> {
         if STANDARD.decode_slice(&nonce, &mut challenge)? != challenge.len() {
             return Err("invalid challenge length".into());
         }
-        let Some(signature) = sign(
-            config.agent.as_deref(),
-            public.as_ref(),
-            key.as_ref(),
-            &challenge,
-        ) else {
+        let signature = sign(socket, public.as_ref(), &challenge, || {
+            private.or_else(|| PrivateKey::read_openssh_file(key_path?).ok())
+        });
+        tried_agent_keys.extend(public);
+        let Some(signature) = signature else {
             continue;
         };
         attempted = true;
@@ -130,7 +160,7 @@ fn run() -> Result<()> {
         }
     }
     if attempted {
-        Err("the server rejected the configured SSH identities".into())
+        Err("the server rejected the SSH identities".into())
     } else {
         Err(
             "no usable SSH identity found. Check IdentityFile or load the key into an SSH agent"
@@ -139,17 +169,17 @@ fn run() -> Result<()> {
     }
 }
 
-/// Ask the agent first, then try the matching local private key.
+/// Ask the agent first, then load and use the local private key if available.
 fn sign(
     socket: Option<&Path>,
     public: Option<&PublicKey>,
-    key: Option<&PrivateKey>,
     message: &[u8],
+    load_private: impl FnOnce() -> Option<PrivateKey>,
 ) -> Option<SshSig> {
     socket
         .zip(public)
         .and_then(|(socket, public)| agent::sign(socket, public, message).ok())
-        .or_else(|| key?.sign("file", HashAlg::Sha512, message).ok())
+        .or_else(|| load_private()?.sign("file", HashAlg::Sha512, message).ok())
 }
 
 /// Create a client that verifies TLS with the system roots or an explicit private CA.

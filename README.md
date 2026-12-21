@@ -35,7 +35,7 @@ Host send
 send ./file.txt
 ```
 
-The CLI prints the download page URL and tries configured identities in order with a fresh challenge for each. For an encrypted key, load it into a running agent and keep its matching public key available. The CLI uses the local agent socket or Windows named pipe; SSH config rules that execute commands are skipped. Set `SEND_URL` for a custom endpoint, `SEND_SSH_CONFIG` for an alternate SSH config, `SEND_CA_FILE` to trust a private CA instead of the system roots, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
+The CLI prints the download page URL and tries `IdentityFile` entries in order with a fresh challenge for each. It then tries other keys loaded in the SSH agent, unless `IdentitiesOnly yes` restricts it to the identity files. Agent keys discovered this way can be used without a public key file on disk. The CLI connects through the local agent socket or Windows named pipe and skips SSH config rules that execute commands. Set `SEND_URL` for a custom endpoint, `SEND_SSH_CONFIG` for an alternate SSH config, `SEND_CA_FILE` to trust a private CA instead of the system roots, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
 
 ## Running with Docker Compose
 

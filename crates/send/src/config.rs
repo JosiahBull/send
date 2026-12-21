@@ -18,6 +18,8 @@ pub struct Settings {
     pub agent: Option<PathBuf>,
     /// The configured identity paths in authentication order.
     pub identities: Vec<PathBuf>,
+    /// Restrict authentication to the configured identity files.
+    pub identities_only: bool,
 }
 
 impl Settings {
@@ -54,6 +56,7 @@ impl Settings {
             base,
             agent,
             identities,
+            identities_only: config.identities_only.unwrap_or_default(),
         })
     }
 }

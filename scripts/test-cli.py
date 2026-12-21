@@ -1,4 +1,4 @@
-"""Run the built CLI with real curl, signing keys, and an SSH agent."""
+"""Run the built CLI with real signing keys and an SSH agent."""
 import argparse
 import base64
 from contextlib import contextmanager
@@ -99,6 +99,7 @@ def real_server(binary, root, authorized):
             RUST_LOG="warn",
             SERVER__PORT=str(port),
             SERVER__DOMAIN=endpoint,
+            RATE_LIMIT__BUCKET_SIZE="32",
             UPLOAD__CACHE_DIRECTORY=str(root / "cache"),
             UPLOAD__MAX_FILE_SIZE="64M",
             AUTH__AUTH_KEYS__0__URL=keys_url + "/handle.keys",
@@ -201,7 +202,7 @@ def protocol_fixture(root, authorized, tls=None):
 
     with http_server(Protocol, tls) as endpoint:
         yield endpoint
-    assert rejected == 2, f"expected one rejection in each CLI invocation, got {rejected}"
+    assert rejected == 4, f"expected the wrong key to be tried first four times, got {rejected}"
 
 
 @contextmanager
@@ -261,7 +262,8 @@ def test(cli, server, root, inprocess=False):
     wrong, authorized = root / "wrong key", root / "agent only key"
     for key in (wrong, authorized):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
-    public = (root / "agent only key.pub").read_bytes()
+    public_file = authorized.with_suffix(".pub")
+    public = public_file.read_bytes()
     endpoint_fixture = real_server(server, root, public) if server else protocol_fixture(root, public, tls)
 
     with ssh_agent(root) as (agent_env, agent_config), endpoint_fixture as endpoint:
@@ -294,7 +296,7 @@ def test(cli, server, root, inprocess=False):
         assert rejected.returncode == 1 and "server rejected" in rejected.stderr, rejected
 
         config.write_text(
-            host + wrong_identity + authorized_identity + agent_config
+            host + wrong_identity + authorized_identity + agent_config + "    IdentitiesOnly yes\n"
         )
         payload = root / ("large spaced.bin" if os.name == "nt" else 'large "quoted".bin')
         with payload.open("wb") as file:
@@ -307,7 +309,20 @@ def test(cli, server, root, inprocess=False):
         with urllib.request.urlopen(upload.stdout.strip() + "/file", context=verify, timeout=20) as body:
             assert int(body.headers["Content-Length"]) == payload.stat().st_size
             assert hashlib.file_digest(body, "sha256").digest() == expected
-    print("Rejected the wrong key, fell back to an agent-only key, and round-tripped 16 MiB.")
+
+        # The authorized key now exists only in the agent and has no IdentityFile entry.
+        public_file.unlink()
+        config.write_text(host + wrong_identity + agent_config + "    IdentitiesOnly yes\n")
+        rejected = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
+        assert rejected.returncode == 1 and "server rejected" in rejected.stderr, rejected
+        assert not rejected.stdout, rejected
+
+        config.write_text(host + wrong_identity + agent_config + "    IdentitiesOnly no\n")
+        discovered = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
+        assert discovered.returncode == 0, discovered
+        with urllib.request.urlopen(discovered.stdout.strip() + "/file", context=verify, timeout=10) as body:
+            assert body.read() == small.read_bytes()
+    print("Verified IdentityFile priority, IdentitiesOnly, agent-only discovery, and a 16 MiB round trip.")
 
 
 def main():

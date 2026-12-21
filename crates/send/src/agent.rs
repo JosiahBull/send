@@ -39,6 +39,45 @@ fn connect(path: &Path) -> Result<impl Read + Write> {
         .open(path)?)
 }
 
+/// Exchange a length-prefixed message with the local SSH agent.
+fn request(path: &Path, request: &[u8]) -> Result<Vec<u8>> {
+    let mut socket = connect(path)?;
+    socket.write_all(&u32::try_from(request.len())?.to_be_bytes())?;
+    socket.write_all(request)?;
+    let mut length = [0; 4];
+    socket.read_exact(&mut length)?;
+    let length = usize::try_from(u32::from_be_bytes(length))?;
+    if !(1..=64 * 1024).contains(&length) {
+        return Err("invalid SSH agent response length".into());
+    }
+    let mut response = vec![0; length];
+    socket.read_exact(&mut response)?;
+    Ok(response)
+}
+
+/// List the public keys available for signing in the agent.
+pub fn identities(path: &Path) -> Result<Vec<PublicKey>> {
+    const REQUEST_IDENTITIES: u8 = 11;
+    const IDENTITIES_ANSWER: u8 = 12;
+    let response = request(path, &[REQUEST_IDENTITIES])?;
+    let mut decoder = Decoder::from_bytes(&response)?;
+    if u8::decode(&mut decoder)? != IDENTITIES_ANSWER {
+        return Err("SSH agent refused to list identities".into());
+    }
+    let count = u32::decode(&mut decoder)?;
+    let mut keys = Vec::new();
+    for _ in 0..count {
+        let key = Vec::<u8>::decode(&mut decoder)?;
+        // Identity comments are informational and have no bearing on selection.
+        decoder.drain_prefixed()?;
+        if let Ok(key) = PublicKey::from_bytes(&key) {
+            keys.push(key);
+        }
+    }
+    decoder.finish(())?;
+    Ok(keys)
+}
+
 /// Ask an agent to sign an SSHSIG payload built by ssh-key.
 pub fn sign(path: &Path, key: &PublicKey, nonce: &[u8]) -> Result<SshSig> {
     const SIGN_REQUEST: u8 = 13;
@@ -52,22 +91,12 @@ pub fn sign(path: &Path, key: &PublicKey, nonce: &[u8]) -> Result<SshSig> {
     } else {
         0
     };
-    let mut request = vec![SIGN_REQUEST];
-    key.to_bytes()?.encode(&mut request)?;
-    payload.encode(&mut request)?;
-    flags.encode(&mut request)?;
+    let mut message = vec![SIGN_REQUEST];
+    key.to_bytes()?.encode(&mut message)?;
+    payload.encode(&mut message)?;
+    flags.encode(&mut message)?;
 
-    let mut socket = connect(path)?;
-    socket.write_all(&u32::try_from(request.len())?.to_be_bytes())?;
-    socket.write_all(&request)?;
-    let mut length = [0; 4];
-    socket.read_exact(&mut length)?;
-    let length = usize::try_from(u32::from_be_bytes(length))?;
-    if !(1..=64 * 1024).contains(&length) {
-        return Err("invalid SSH agent response length".into());
-    }
-    let mut response = vec![0; length];
-    socket.read_exact(&mut response)?;
+    let response = request(path, &message)?;
     let mut decoder = Decoder::from_bytes(&response)?;
     if u8::decode(&mut decoder)? != SIGN_RESPONSE {
         return Err("SSH agent refused to sign".into());
