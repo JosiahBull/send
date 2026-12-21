@@ -734,6 +734,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -983,6 +984,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
+ "pkcs8",
  "signature",
 ]
 
@@ -994,8 +996,11 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "serde",
  "sha2",
+ "signature",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1020,6 +1025,8 @@ dependencies = [
  "ff",
  "group",
  "hybrid-array",
+ "pem-rfc7468",
+ "pkcs8",
  "rand_core 0.10.1",
  "sec1",
  "subtle",
@@ -2593,6 +2600,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "pkcs1"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
+dependencies = [
+ "der",
+ "spki",
+]
+
+[[package]]
 name = "pkcs8"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3050,9 +3067,12 @@ dependencies = [
  "crypto-primes",
  "digest 0.11.3",
  "hmac",
+ "pkcs1",
+ "pkcs8",
  "rand_core 0.10.1",
  "sha2",
  "signature",
+ "spki",
  "zeroize",
 ]
 
@@ -3236,12 +3256,18 @@ name = "send"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "ed25519-dalek",
  "getrandom 0.4.4",
+ "p256",
+ "p384",
+ "p521",
+ "rsa",
  "serde_json",
  "ssh-encoding",
  "ssh-key",
  "ureq",
  "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]

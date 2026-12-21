@@ -35,6 +35,12 @@ The CLI connects to the agent at `SSH_AUTH_SOCK`. On Windows it defaults to `\\.
 
 If Send reports that the agent has no usable keys, run `ssh-add -l` in the same shell to see which keys are loaded. Use `ssh-add` with the path to a key the server trusts if it is missing.
 
+To sign directly with an unencrypted OpenSSH or PEM private key, pass its absolute path with `--key`. This mode does not require a running agent. Load encrypted keys into the agent instead.
+
+```bash
+send --key /path/to/key.pem ./file.txt
+```
+
 ## Running with Docker Compose
 
 ```bash

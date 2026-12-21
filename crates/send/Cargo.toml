@@ -9,11 +9,17 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+ed25519-dalek = { version = "3.0", default-features = false, features = ["pem"] }
 getrandom = "0.4"
+p256 = { version = "0.14", default-features = false, features = ["pem"] }
+p384 = { version = "0.14", default-features = false, features = ["pem"] }
+p521 = { version = "0.14", default-features = false, features = ["pem"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding"] }
 serde_json.workspace = true
 ssh-encoding = "0.4.2"
-ssh-key.workspace = true
+ssh-key = { workspace = true, features = ["crypto"] }
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 # Keep the Win32 bindings compatible with the Windows 7 build.

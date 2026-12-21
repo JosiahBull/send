@@ -4,28 +4,22 @@ use std::{env, path::PathBuf};
 
 use crate::Result;
 
-/// The resolved server and SSH agent endpoints.
-pub struct Settings {
-    /// The server's base HTTP(S) URL.
-    pub base: String,
-    /// The agent's socket or named pipe.
-    pub agent: PathBuf,
+/// Read and validate the HTTP(S) destination for signed requests.
+pub fn server_url() -> Result<String> {
+    let url = env::var("SEND_URL").map_err(|_| "set SEND_URL to the Send server URL")?;
+    Ok(endpoint(&url)?.into())
 }
 
-impl Settings {
-    /// Read the server URL and resolve the platform's SSH agent endpoint.
-    pub fn load() -> Result<Self> {
-        let url = env::var("SEND_URL").map_err(|_| "set SEND_URL to the Send server URL")?;
-        let base = endpoint(&url)?.to_owned();
-        let agent = env::var_os("SSH_AUTH_SOCK")
-            .filter(|socket| !socket.is_empty())
-            .map(PathBuf::from);
-        #[cfg(windows)]
-        let agent = agent.unwrap_or_else(|| PathBuf::from(r"\\.\pipe\openssh-ssh-agent"));
-        #[cfg(not(windows))]
-        let agent = agent.ok_or("set SSH_AUTH_SOCK to a running SSH agent's socket")?;
-        Ok(Self { base, agent })
-    }
+/// Resolve the platform's SSH agent endpoint.
+pub fn agent_path() -> Result<PathBuf> {
+    let agent = env::var_os("SSH_AUTH_SOCK")
+        .filter(|socket| !socket.is_empty())
+        .map(PathBuf::from);
+    #[cfg(windows)]
+    let agent = agent.unwrap_or_else(|| PathBuf::from(r"\\.\pipe\openssh-ssh-agent"));
+    #[cfg(not(windows))]
+    let agent = agent.ok_or("set SSH_AUTH_SOCK to a running SSH agent's socket")?;
+    Ok(agent)
 }
 
 /// Validate the HTTP(S) destination for signed requests.

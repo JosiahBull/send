@@ -124,7 +124,7 @@ def real_server(binary, root, authorized):
 def protocol_fixture(root, authorized, tls=None):
     """Use the wire protocol on Windows, where the Unix server does not build."""
     allowed = root / "allowed_signers"
-    allowed.write_bytes(b"send-test " + authorized)
+    allowed.write_bytes(b"".join(b"send-test " + key + b"\n" for key in authorized.splitlines()))
     signature_file = root / "signature"
     challenges = set()
     payload = None
@@ -262,7 +262,17 @@ def test(cli, server, root, inprocess=False):
     for key in (wrong, authorized):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
     public_file = authorized.with_suffix(".pub")
-    public = public_file.read_bytes()
+    pem = root / "direct signer.pem"
+    subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", pem],
+        check=True, capture_output=True, timeout=15,
+    )
+    # OpenSSH may require owner-only file permissions when exporting a public key.
+    pem.chmod(0o600)
+    pem_public = subprocess.run(
+        ["ssh-keygen", "-y", "-f", pem], check=True, capture_output=True, timeout=10,
+    ).stdout
+    public = public_file.read_bytes() + pem_public
     endpoint_fixture = real_server(server, root, public) if server else protocol_fixture(root, public, tls)
 
     with ssh_agent(root) as agent_env, endpoint_fixture as endpoint:
@@ -307,8 +317,23 @@ def test(cli, server, root, inprocess=False):
         rejected = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
         assert rejected.returncode == 1 and "server rejected" in rejected.stderr, rejected
 
-        # The authorized key exists only in the agent, and the SSH config is ignored.
+        # Explicit keys work with an unreachable agent, for both PEM and OpenSSH formats.
+        disconnected = dict(env, SSH_AUTH_SOCK=str(missing_socket))
+        for key in (pem, authorized):
+            signed = subprocess.run(
+                [cli, "--key", key, small], env=disconnected, capture_output=True, text=True, timeout=15,
+            )
+            assert signed.returncode == 0, signed
+            with urllib.request.urlopen(signed.stdout.strip() + "/file", context=verify, timeout=10) as body:
+                assert body.read() == small.read_bytes()
+
         subprocess.run(["ssh-add", authorized], env=agent_env, check=True, timeout=10)
+        # Explicit signing must never retry with an authorized agent key.
+        rejected = subprocess.run(
+            [cli, "--key", wrong, small], env=env, capture_output=True, text=True, timeout=15,
+        )
+        assert rejected.returncode == 1 and "rejected the key supplied with --key" in rejected.stderr, rejected
+        # The authorized key now exists only in the agent, and the SSH config is ignored.
         authorized.unlink()
         public_file.unlink()
         payload = root / ("large spaced.bin" if os.name == "nt" else 'large "quoted".bin')
@@ -323,7 +348,7 @@ def test(cli, server, root, inprocess=False):
             assert int(body.headers["Content-Length"]) == payload.stat().st_size
             assert hashlib.file_digest(body, "sha256").digest() == expected
 
-    print("Verified environment-only configuration, agent signing, and a 16 MiB round trip.")
+    print("Verified agent and explicit key signing, environment configuration, and a 16 MiB round trip.")
 
 
 def main():

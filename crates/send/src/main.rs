@@ -1,6 +1,7 @@
 mod agent;
 mod args;
 mod config;
+mod private_key;
 
 use std::{
     collections::HashSet,
@@ -15,11 +16,19 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use ssh_key::LineEnding;
+use ssh_key::{HashAlg, LineEnding, PrivateKey, PublicKey};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 
 /// Errors reported by the CLI.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// A signing candidate for this upload.
+enum Signer<'a> {
+    /// Sign with the explicitly requested private key.
+    File(&'a PrivateKey),
+    /// Ask the agent to sign with a listed public key.
+    Agent(&'a Path, &'a PublicKey),
+}
 
 fn main() -> std::process::ExitCode {
     match run() {
@@ -31,9 +40,9 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// Try keys from the SSH agent and print the download URL.
+/// Sign the upload challenge and print the download URL.
 fn run() -> Result<()> {
-    let args::Command::Upload(args::Args { path, expiry }) = args::parse(
+    let args::Command::Upload(args::Args { path, expiry, key }) = args::parse(
         env::args_os().skip(1),
         env::var_os("SEND_EXPIRY_SECS").as_deref(),
     )?
@@ -50,26 +59,36 @@ fn run() -> Result<()> {
     if !info.is_file() || size == 0 {
         return Err("expected a non-empty regular file".into());
     }
-    let config = config::Settings::load()?;
-    let socket = &config.agent;
-    let agent_keys = agent::identities(socket)
-        .map_err(|error| format!("cannot list keys from the SSH agent: {error}"))?;
-    if agent_keys.is_empty() {
-        return Err(
-            "the SSH agent has no usable keys. Run 'ssh-add -l' in this shell to check which keys are loaded, then load an authorized key"
-                .into(),
-        );
-    }
-    let client = http_client()?;
-    let nonce_url = format!("{}/api/v1/nonce", config.base);
-    let upload_url = format!("{}/api/v1/upload", config.base);
-    let mut attempted = false;
-    let mut tried_agent_keys = HashSet::new();
-    for key in &agent_keys {
-        if !tried_agent_keys.insert(key.key_data()) {
-            continue;
+    let base = config::server_url()?;
+    let private;
+    let socket;
+    let agent_keys;
+    let signers = if let Some(key) = &key {
+        private = private_key::load(key)
+            .map_err(|error| format!("cannot use --key {}: {error}", key.display()))?;
+        vec![Signer::File(&private)]
+    } else {
+        socket = config::agent_path()?;
+        agent_keys = agent::identities(&socket)
+            .map_err(|error| format!("cannot list keys from the SSH agent: {error}"))?;
+        if agent_keys.is_empty() {
+            return Err(
+                "the SSH agent has no usable keys. Run 'ssh-add -l' in this shell to check which keys are loaded, then load an authorized key"
+                    .into(),
+            );
         }
-
+        let mut seen = HashSet::new();
+        agent_keys
+            .iter()
+            .filter(|key| seen.insert(key.key_data()))
+            .map(|key| Signer::Agent(&socket, key))
+            .collect()
+    };
+    let client = http_client()?;
+    let nonce_url = format!("{base}/api/v1/nonce");
+    let upload_url = format!("{base}/api/v1/upload");
+    let mut attempted = false;
+    for signer in signers {
         let mut response = client.get(&nonce_url).call()?;
         if response.status() != 200 {
             return Err(format!("nonce request returned HTTP {}", response.status()).into());
@@ -85,8 +104,14 @@ fn run() -> Result<()> {
         if STANDARD.decode_slice(&nonce, &mut challenge)? != challenge.len() {
             return Err("invalid challenge length".into());
         }
-        let Ok(signature) = agent::sign(socket, key, &challenge) else {
-            continue;
+        let signature = match signer {
+            Signer::File(key) => key.sign("file", HashAlg::Sha512, &challenge)?,
+            Signer::Agent(socket, key) => {
+                let Ok(signature) = agent::sign(socket, key, &challenge) else {
+                    continue;
+                };
+                signature
+            }
         };
         attempted = true;
         let pem: String = signature.to_pem(LineEnding::LF)?.lines().collect();
@@ -109,13 +134,15 @@ fn run() -> Result<()> {
                 {
                     return Err("invalid upload ID".into());
                 }
-                println!("{}/{id}", config.base);
+                println!("{base}/{id}");
                 return Ok(());
             }
             status => return Err(format!("upload failed (HTTP {status})").into()),
         }
     }
-    if attempted {
+    if key.is_some() {
+        Err("the server rejected the key supplied with --key".into())
+    } else if attempted {
         Err("the server rejected the SSH identities".into())
     } else {
         Err("the SSH agent could not sign with any of its keys".into())
