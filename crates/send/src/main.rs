@@ -55,7 +55,10 @@ fn run() -> Result<()> {
     let agent_keys = agent::identities(socket)
         .map_err(|error| format!("cannot list keys from the SSH agent: {error}"))?;
     if agent_keys.is_empty() {
-        return Err("the SSH agent has no usable keys. Load an authorized key".into());
+        return Err(
+            "the SSH agent has no usable keys. Run 'ssh-add -l' in this shell to check which keys are loaded, then load an authorized key"
+                .into(),
+        );
     }
     let client = http_client()?;
     let nonce_url = format!("{}/api/v1/nonce", config.base);

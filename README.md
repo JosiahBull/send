@@ -33,6 +33,8 @@ send ./file.txt
 
 The CLI connects to the agent at `SSH_AUTH_SOCK`. On Windows it defaults to `\\.\pipe\openssh-ssh-agent` when `SSH_AUTH_SOCK` is unset. It tries the keys listed by the agent with a fresh challenge for each, then prints the download page URL. Set `SEND_CA_FILE` to trust a private CA instead of the system roots, or `SEND_EXPIRY_SECS` to override the default six-hour expiry.
 
+If Send reports that the agent has no usable keys, run `ssh-add -l` in the same shell to see which keys are loaded. Use `ssh-add` with the path to a key the server trusts if it is missing.
+
 ## Running with Docker Compose
 
 ```bash

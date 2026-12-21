@@ -292,6 +292,12 @@ def test(cli, server, root, inprocess=False):
         assert failed.returncode == 1 and "cannot list keys from the SSH agent" in failed.stderr, failed
         assert not failed.stdout, failed
 
+        if os.name != "nt":
+            # The test starts a private, empty agent on Unix. Windows uses the shared service.
+            failed = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
+            assert failed.returncode == 1 and "SSH agent has no usable keys" in failed.stderr, failed
+            assert "ssh-add -l" in failed.stderr and not failed.stdout, failed
+
         subprocess.run(["ssh-add", wrong], env=agent_env, check=True, timeout=10)
         if ca:
             failed = subprocess.run([cli, small], env=env, capture_output=True, text=True, timeout=15)
