@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo build --locked --release --package server \
     && install -Dm755 target/release/server /out/send-server
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates \
     && mkdir -p /data/cache && chown -R 10001:10001 /data
 COPY --from=build /out/send-server /usr/local/bin/send-server
